@@ -1624,12 +1624,20 @@ async function geminiLowLevelFetch(targetUrl, { method, headers, body = undefine
   return { res, status: res.status, location: res.headers.get("location") || "", setCookies };
 }
 
+function sanitizeCookieString(raw) {
+  return String(raw || "")
+    .replace(/^cookie\s*:\s*/i, "")
+    .replace(/^["']|["']$/g, "")
+    .replace(/[\r\n]+/g, "; ")
+    .trim();
+}
+
 async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, upstream, signal) {
-  let activeCookie = startCookie;
+  let activeCookie = sanitizeCookieString(startCookie);
   let targetUrl = "https://gemini.google.com/app";
   let lastRes = null, lastStatus = 0;
 
-  for (let hop = 0; hop < 4; hop++) {
+  for (let hop = 0; hop < 6; hop++) {
     const { res, status, location, setCookies } = await geminiLowLevelFetch(targetUrl, {
       method: "GET",
       headers: {
@@ -1646,8 +1654,13 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
 
     if (status >= 300 && status < 400) {
       await res.body?.cancel?.().catch(() => {});
-      if (/google\.com\/sorry/i.test(location)) return { error: "Google chặn IP bằng CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
-      if (/accounts\.google\.com/i.test(location)) return { error: "Cookie Gemini hết hạn (chuyển về đăng nhập)", status: 401, cookie: activeCookie };
+      if (/google\.com\/sorry/i.test(location)) {
+        return { error: "Google chặn IP bằng CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
+      }
+      const isPassiveCheck = /accounts\.google\.com\/ServiceLogin.*passive=/i.test(location) || /RotateCookies/i.test(location);
+      if (/accounts\.google\.com/i.test(location) && !isPassiveCheck) {
+        return { error: `Cookie bị từ chối (redirect -> ${location.slice(0, 120)})`, status: 401, cookie: activeCookie };
+      }
       if (!location) break;
       targetUrl = new URL(location, targetUrl).toString();
       continue;
@@ -1662,7 +1675,9 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
   const snlm0e = html.match(/"SNlM0e":"([^"]+)"/)?.[1] || "";
   const bl = html.match(/"cfb2h":"([^"]+)"/)?.[1] || "";
   const fsid = html.match(/"FdrFJe":"([^"]+)"/)?.[1] || "";
-  if (!snlm0e) return { error: `Không lấy được SNlM0e (HTTP ${lastStatus}) — Cookie hết hạn hoặc bị chặn`, status: 401, cookie: activeCookie };
+  if (!snlm0e) {
+    return { error: `Không lấy được SNlM0e (HTTP ${lastStatus}, url=${targetUrl.slice(0, 80)})`, status: 401, cookie: activeCookie };
+  }
 
   return {
     cookie: activeCookie,

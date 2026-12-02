@@ -1603,7 +1603,7 @@ async function clearStats(){if(confirm("Xóa toàn bộ logs?")){await api("/adm
 const TOOL_OPEN_TAG = "<tool_call>";
 const TOOL_CLOSE_TAG = "</tool_call>";
 
-async function geminiLowLevelFetch(targetUrl, { method, headers, body, signal }, upstream) {
+async function geminiLowLevelFetch(targetUrl, { method, headers, body = undefined, signal }, upstream) {
   if (upstream?.relayUrl) {
     const relayHeaders = {
       "Content-Type": headers["Content-Type"] || "text/plain;charset=UTF-8",

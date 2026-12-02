@@ -1,5 +1,5 @@
 // ============================================================================
-// Cloudflare Worker AI Gateway v3.4.1 (Anti-Ban & Anti-/sorry/ Edition)
+// Cloudflare Worker AI Gateway v3.4.2 (Anti-Ban & Anti-/sorry/ Edition)
 // ============================================================================
 
 const CORS_HEADERS = {
@@ -10,7 +10,7 @@ const CORS_HEADERS = {
 };
 
 const CONFIG = {
-  VERSION: "3.4.1",
+  VERSION: "3.4.2",
   MAX_RETRY_KEYS_PER_UPSTREAM: 6,
   TRANSIENT_RETRIES: 2,
   RETRY_BASE_DELAY_MS: 400,
@@ -1035,7 +1035,7 @@ async function collectResponsesFromSSE(reader, fallbackModel, abortController) {
         if (!d || d === "[DONE]") continue;
         let evt; try { evt = JSON.parse(d); } catch { continue; }
         if (evt.response?.model) model = evt.response.model;
-        if (evt.type === "response.completed" && evt.response) completed = evt.response;
+        if ((evt.type === "response.completed" || evt.type === "response.incomplete") && evt.response) completed = evt.response;
         else if (evt.type === "response.output_text.delta" && evt.delta) accText += evt.delta;
         else if ((evt.type === "response.reasoning_summary_text.delta" || evt.type === "response.reasoning_text.delta") && evt.delta) accReason += evt.delta;
         else if (evt.type === "response.output_item.added" && evt.item?.type === "function_call") calls.set(evt.item.id || evt.item.call_id, { type: "function_call", id: evt.item.id, call_id: evt.item.call_id || evt.item.id, name: evt.item.name || "", arguments: evt.item.arguments || "" });
@@ -1044,7 +1044,17 @@ async function collectResponsesFromSSE(reader, fallbackModel, abortController) {
       }
     }
   } catch (e) { abortController?.abort(e); }
-  if (completed) return completed;
+  if (completed) {
+    // Một số upstream gửi response.completed với output rỗng: bù phần chữ và tool đã nhận qua delta.
+    const out = Array.isArray(completed.output) ? completed.output : [];
+    const hasText = out.some((it) => it?.type === "message" && Array.isArray(it.content) && it.content.some((c) => c && (c.type === "output_text" || c.type === "text") && c.text));
+    const hasCalls = out.some((it) => it?.type === "function_call");
+    if (!hasText && accText) out.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: accText }] });
+    if (!hasCalls) for (const c of calls.values()) out.push(c);
+    completed.output = out;
+    if (typeof completed.output_text !== "string" && accText) completed.output_text = accText;
+    return completed;
+  }
   const output = [];
   if (accReason) output.push({ type: "reasoning", summary: [{ type: "summary_text", text: accReason }] });
   if (accText) output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: accText }] });
@@ -1058,9 +1068,14 @@ function convertResponsesJsonToChatCompletion(data, fallbackModel) {
   if (Array.isArray(data.output)) {
     const textParts = [];
     for (const item of data.output) {
-      if (item.type === "reasoning" && Array.isArray(item.summary)) for (const s of item.summary) if (s.text) reasonParts.push(s.text);
-      else if (item.type === "message" && Array.isArray(item.content)) for (const c of item.content) if (c.type === "output_text" || c.type === "text") textParts.push(c.text || "");
-      else if (item.type === "function_call") toolCalls.push({ id: item.call_id || item.id || `call_${toolCalls.length}`, type: "function", function: { name: item.name || "", arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {}) } });
+      if (!item) continue;
+      if (item.type === "reasoning" && Array.isArray(item.summary)) {
+        for (const s of item.summary) if (s?.text) reasonParts.push(s.text);
+      } else if (item.type === "message" && Array.isArray(item.content)) {
+        for (const c of item.content) if (c && (c.type === "output_text" || c.type === "text")) textParts.push(c.text || "");
+      } else if (item.type === "function_call") {
+        toolCalls.push({ id: item.call_id || item.id || `call_${toolCalls.length}`, type: "function", function: { name: item.name || "", arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {}) } });
+      }
     }
     if (!contentText && textParts.length) contentText = textParts.join("");
   }
@@ -1068,7 +1083,7 @@ function convertResponsesJsonToChatCompletion(data, fallbackModel) {
   if (reasonParts.length) msg.reasoning_content = reasonParts.join("\n");
   if (toolCalls.length) msg.tool_calls = toolCalls;
   const u = extractResponsesUsage(data);
-  return { id: data.id || `chatcmpl_${Date.now()}`, object: "chat.completion", created: data.created_at || Math.floor(Date.now() / 1000), model: data.model || fallbackModel, choices: [{ index: 0, message: msg, finish_reason: toolCalls.length ? "tool_calls" : "stop" }], usage: { prompt_tokens: u.inputTokens, completion_tokens: u.outputTokens, total_tokens: u.inputTokens + u.outputTokens, prompt_tokens_details: { cached_tokens: u.cachedTokens } } };
+  return { id: data.id || `chatcmpl_${Date.now()}`, object: "chat.completion", created: data.created_at || Math.floor(Date.now() / 1000), model: data.model || fallbackModel, choices: [{ index: 0, message: msg, finish_reason: toolCalls.length ? "tool_calls" : data.status === "incomplete" ? "length" : "stop" }], usage: { prompt_tokens: u.inputTokens, completion_tokens: u.outputTokens, total_tokens: u.inputTokens + u.outputTokens, prompt_tokens_details: { cached_tokens: u.cachedTokens } } };
 }
 
 function convertResponsesJsonToAnthropic(data, fallbackModel) {
@@ -1076,14 +1091,14 @@ function convertResponsesJsonToAnthropic(data, fallbackModel) {
   if (Array.isArray(data.output)) {
     for (const item of data.output) {
       if (item.type === "reasoning" && Array.isArray(item.summary)) { const t = item.summary.map((s) => s.text || "").filter(Boolean).join("\n"); if (t) content.push({ type: "thinking", thinking: t }); }
-      else if (item.type === "message" && Array.isArray(item.content)) for (const c of item.content) if ((c.type === "output_text" || c.type === "text") && c.text) content.push({ type: "text", text: c.text });
+      else if (item.type === "message" && Array.isArray(item.content)) { for (const c of item.content) if (c && (c.type === "output_text" || c.type === "text") && c.text) content.push({ type: "text", text: c.text }); }
       else if (item.type === "function_call") { hasToolUse = true; let inp = {}; try { inp = typeof item.arguments === "string" ? JSON.parse(item.arguments || "{}") : item.arguments || {}; } catch {} content.push({ type: "tool_use", id: item.call_id || item.id || `toolu_${Date.now()}`, name: item.name || "", input: inp }); }
     }
   }
   if (!content.length && typeof data.output_text === "string" && data.output_text) content.push({ type: "text", text: data.output_text });
   if (!content.length) content.push({ type: "text", text: "" });
   const u = extractResponsesUsage(data);
-  return { id: data.id || `msg_${Date.now()}`, type: "message", role: "assistant", model: data.model || fallbackModel, content, stop_reason: hasToolUse ? "tool_use" : "end_turn", stop_sequence: null, usage: { input_tokens: u.inputTokens, output_tokens: u.outputTokens, cache_read_input_tokens: u.cachedTokens } };
+  return { id: data.id || `msg_${Date.now()}`, type: "message", role: "assistant", model: data.model || fallbackModel, content, stop_reason: hasToolUse ? "tool_use" : data.status === "incomplete" ? "max_tokens" : "end_turn", stop_sequence: null, usage: { input_tokens: u.inputTokens, output_tokens: u.outputTokens, cache_read_input_tokens: u.cachedTokens } };
 }
 
 function convertChatJsonToAnthropic(chat, fallbackModel) {
@@ -1558,11 +1573,11 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
 }
 
 function renderAdminHTML() {
-  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.4.1</title><style>
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.4.2</title><style>
 :root{--bg:#0b0f17;--card:#121826;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#3b82f6;--red:#ef4444}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--border);flex-wrap:wrap;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}.badge{font-size:11px;padding:3px 8px;border-radius:999px;font-weight:600;background:#1e293b;color:#93c5fd}.badge.ok{background:#064e3b;color:#6ee7b7}.badge.warn{background:#78350f;color:#fcd34d}.badge.err{background:#7f1d1d;color:#fca5a5}main{max-width:1360px;margin:0 auto;padding:20px;display:grid;gap:16px}.tabs{display:flex;gap:8px;border-bottom:1px solid var(--border);padding-bottom:10px}.tab-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600}.tab-btn.active{background:#1e293b;border-color:#334155;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.up-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}.up-card{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:12px}.stat-label{color:var(--muted);font-size:12px;margin-bottom:6px}.stat-val{font-size:24px;font-weight:700}.stat-sub{color:var(--muted);font-size:12px;margin-top:4px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px}.head h2{margin:0;font-size:15px}button{background:#1f2937;color:var(--text);border:1px solid #374151;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}button:hover{background:#374151}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:#7f1d1d;border-color:#991b1b;color:#fecaca}input,select{background:#0f172a;color:var(--text);border:1px solid #334155;padding:7px 10px;border-radius:6px;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;text-transform:uppercase}.mono{font-family:ui-monospace,monospace;font-size:12px}.wrap{overflow-x:auto}#loginBox{max-width:380px;margin:100px auto;text-align:center}.acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.stack{display:grid;gap:16px}.hidden{display:none!important}#toast{position:fixed;bottom:20px;right:20px;background:#065f46;color:#ecfdf5;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none}#toast.show{opacity:1}
 </style></head><body>
-<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.4.1 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
-<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.4.1</span> <span id="storageBadge" class="badge">...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
+<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.4.2 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
+<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.4.2</span> <span id="storageBadge" class="badge">...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
 <main><div class="tabs"><button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">📊 Tổng quan & Keys</button><button id="tabBtn-models" class="tab-btn" onclick="switchTab('models')">🤖 Models API <span id="modelsCountBadge" class="badge">-</span></button></div>
 <div id="tab-overview" class="stack">
 <div class="grid"><div class="card"><div class="stat-label">Tổng Requests</div><div class="stat-val" id="stReq">0</div><div class="stat-sub" id="stRate">Success: 100%</div></div><div class="card"><div class="stat-label">Failovers đã cứu</div><div class="stat-val" id="stFailover">0</div><div class="stat-sub" id="stErr">Errors: 0</div></div><div class="card"><div class="stat-label">Tokens</div><div class="stat-val" id="stTok">0</div><div class="stat-sub" id="stCache">In/Out/Cache</div></div><div class="card"><div class="stat-label">Keys / Cookies</div><div class="stat-val" id="stKeys">0/0</div><div class="stat-sub" id="stKv">KV: Off</div></div></div>

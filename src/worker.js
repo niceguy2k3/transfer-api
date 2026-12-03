@@ -1,5 +1,5 @@
 // ============================================================================
-// Cloudflare Worker AI Gateway v3.4.2 (Anti-Ban & Anti-/sorry/ Edition)
+// Cloudflare Worker AI Gateway v3.5.0 (Dynamic Routing + Anti-Ban Edition)
 // ============================================================================
 
 const CORS_HEADERS = {
@@ -10,7 +10,7 @@ const CORS_HEADERS = {
 };
 
 const CONFIG = {
-  VERSION: "3.4.2",
+  VERSION: "3.5.0",
   MAX_RETRY_KEYS_PER_UPSTREAM: 6,
   TRANSIENT_RETRIES: 2,
   RETRY_BASE_DELAY_MS: 400,
@@ -51,17 +51,25 @@ const GEMINI_DEFAULT_ANTIBAN = {
   cooldownOnAuthErrMs: 60 * 60 * 1000
 };
 
+const DEFAULT_ROUTING_CONFIG = {
+  mode: "auto", // "auto" | "round_robin" | "only"
+  onlyUpstream: "",
+  modelOverrides: {}
+};
+
 const GEMINI_WEB_DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const ALLOWED_CLIENT_UA_REGEX = /(codex|claude|cursor|kilo|cline|roo|opencode|trae|copilot|grok|qoder|hermes|zcode)/i;
 const REASONING_MODEL_REGEX = /(^|\/)(o1|o3|o4|gpt-5|codex|deepseek-reasoner|deepseek-r1|qwq)/i;
 const SANITIZE_400_REGEX = /(unsupported parameter|unknown parameter|not supported with this model|does not support|invalid_request_error|temperature|top_p|reasoning|max_tokens|max_completion_tokens|stream_options)/i;
 
 let modelsCache = { expiresAt: 0, payload: null };
+let localRrCounter = 0;
 const localState = {
   syncedAt: 0,
   keyHealth: {},
   geminiDaily: { date: "", counts: {} },
   geminiCookies: {},
+  routing: { ...DEFAULT_ROUTING_CONFIG, modelOverrides: {} },
   stats: { requests: 0, success: 0, errors: 0, failovers: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
   virtualKeys: {},
   logs: []
@@ -84,6 +92,8 @@ export default {
     const upstreamConfig = configResult.data;
     const modelAliases = parseModelAliases(env.MODEL_ALIASES);
 
+    await syncLocalStateFromDO(env, false);
+
     if (subPath === "" || subPath === "v1" || subPath === "health") {
       return jsonResponse({
         status: "online",
@@ -94,6 +104,7 @@ export default {
         durable_object: Boolean(env.GATEWAY_STATE),
         kv_cache: Boolean(env.GATEWAY_KV),
         aliases_count: Object.keys(modelAliases).length,
+        routing: localState.routing,
         upstreams: upstreamConfig.map((u) => ({
           name: u.name,
           apiType: resolveApiType(u),
@@ -105,8 +116,6 @@ export default {
         endpoints: ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/models", "/admin"]
       });
     }
-
-    await syncLocalStateFromDO(env, false);
 
     const clientKey = extractClientApiKey(request);
     const authResult = await authenticateRequest(clientKey, env);
@@ -146,14 +155,22 @@ export default {
       }
     }
 
-    const candidateUpstreams = buildCandidateUpstreams(upstreamConfig, detectedUpstreamName, realModelName);
+    let activeRouting = localState.routing || DEFAULT_ROUTING_CONFIG;
+    let rrIndex = 0;
+    if (activeRouting.mode === "round_robin" && upstreamConfig.length > 1) {
+      const rrRes = await getNextRoundRobinIndex(env);
+      rrIndex = rrRes.index;
+      if (rrRes.routing) activeRouting = rrRes.routing;
+    }
+
+    const candidateUpstreams = buildCandidateUpstreams(upstreamConfig, detectedUpstreamName, realModelName, activeRouting, rrIndex);
     const stickyHash = computeStickyHash(bodyJson, authResult.keyLabel);
     const clientStreamRequested = Boolean(bodyJson && bodyJson.stream);
     const includeUsage = Boolean(bodyJson?.stream_options?.include_usage);
     const reqStartTime = Date.now();
 
     const execResult = await executeAcrossUpstreams({
-      candidateUpstreams, subPath, urlSearch: url.search, httpMethod,
+      candidateUpstreams, routing: activeRouting, subPath, urlSearch: url.search, httpMethod,
       incomingHeaders: request.headers, rawBodyText, bodyJson, realModelName,
       isNativeResponsesRoute, isChatCompletionsRoute, isAnthropicRoute,
       clientStreamRequested, clientKey, env, ctx, stickyHash
@@ -196,6 +213,7 @@ export default {
 
     const extraDebugHeaders = {
       "X-Gateway-Upstream": activeUpstream.name,
+      "X-Gateway-Routing": activeRouting.mode,
       "X-Gateway-TTFB": `${ttfbMs}ms`,
       "X-Gateway-Failovers": String(failoverCount)
     };
@@ -249,7 +267,7 @@ export default {
 // ============================================================================
 async function executeAcrossUpstreams(params) {
   const {
-    candidateUpstreams, subPath, urlSearch, httpMethod, incomingHeaders, rawBodyText, bodyJson,
+    candidateUpstreams, routing, subPath, urlSearch, httpMethod, incomingHeaders, rawBodyText, bodyJson,
     realModelName, isNativeResponsesRoute, isChatCompletionsRoute, isAnthropicRoute,
     clientStreamRequested, clientKey, env, ctx, stickyHash
   } = params;
@@ -261,6 +279,7 @@ async function executeAcrossUpstreams(params) {
     const apiType = resolveApiType(upstream);
     const isGeminiWeb = apiType === "gemini-web";
     const antiBan = isGeminiWeb ? resolveGeminiAntiBan(upstream) : null;
+    const forceQueueGemini = isGeminiWeb && candidateUpstreams.length === 1;
     lastUpstream = upstream.name;
 
     let rawKeys = Array.isArray(upstream.keys) ? upstream.keys.filter(Boolean) : [];
@@ -276,7 +295,12 @@ async function executeAcrossUpstreams(params) {
       continue;
     }
 
-    const effectiveModel = mapModelForUpstream(upstream, realModelName);
+    const overrideModel = routing?.modelOverrides?.[upstream.name] || "";
+    let effectiveModel = overrideModel || mapModelForUpstream(upstream, realModelName);
+    if (!overrideModel && routing?.mode && routing.mode !== "auto" && !upstreamSupportsModel(upstream, realModelName) && Array.isArray(upstream.models) && upstream.models.length > 0) {
+      effectiveModel = upstream.models[0];
+    }
+
     const routePlan = buildUpstreamRequestPlan({
       upstream, subPath, httpMethod, rawBodyText, bodyJson, effectiveModel,
       isNativeResponsesRoute, isChatCompletionsRoute, isAnthropicRoute, clientStreamRequested, strictSanitize: false
@@ -304,7 +328,7 @@ async function executeAcrossUpstreams(params) {
         if (isGeminiWeb) {
           let payloadForGWeb = bodyJson || {};
           if (routePlan.outgoingBodyText) { try { payloadForGWeb = JSON.parse(routePlan.outgoingBodyText); } catch {} }
-          res = await callGeminiWebUpstream({ env, ctx, upstream, cookieStr: keyEntry.apiKey, keyId: keyEntry.keyId, model: effectiveModel, chatPayload: payloadForGWeb, signal: abortController.signal });
+          res = await callGeminiWebUpstream({ env, ctx, upstream, cookieStr: keyEntry.apiKey, keyId: keyEntry.keyId, model: effectiveModel, chatPayload: payloadForGWeb, signal: abortController.signal, forceQueue: forceQueueGemini });
         } else {
           res = await fetch(targetUrl, { method: httpMethod, headers: upstreamHeaders, body: bodyBuffer, redirect: "follow", signal: abortController.signal });
         }
@@ -331,7 +355,8 @@ async function executeAcrossUpstreams(params) {
               errorSummary = `SSE fake-200 error: ${peekResult.error}`; failoverCount++;
               const isQuotaOrAuth = /(quota|insufficient|credit|balance|unauthorized|invalid_api_key|billing|cookie|snlm0e)/i.test(peekResult.error);
               const isRateLimit = /(rate_limit|429|too many|overloaded|sorry|captcha)/i.test(peekResult.error);
-              const cdMs = isGeminiWeb ? (isQuotaOrAuth ? antiBan.cooldownOnAuthErrMs : antiBan.cooldownOn429Ms) : (isQuotaOrAuth ? CONFIG.COOLDOWN_AUTH_OR_QUOTA_MS : isRateLimit ? CONFIG.COOLDOWN_RATE_LIMIT_DEFAULT_MS : CONFIG.COOLDOWN_TRANSIENT_BASE_MS);
+              const geminiTransientCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
+              const cdMs = isGeminiWeb ? (isQuotaOrAuth ? antiBan.cooldownOnAuthErrMs : isRateLimit ? antiBan.cooldownOn429Ms : geminiTransientCd) : (isQuotaOrAuth ? CONFIG.COOLDOWN_AUTH_OR_QUOTA_MS : isRateLimit ? CONFIG.COOLDOWN_RATE_LIMIT_DEFAULT_MS : CONFIG.COOLDOWN_TRANSIENT_BASE_MS);
               reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: isQuotaOrAuth ? 403 : isRateLimit ? 429 : 502, cooldownMs: cdMs, error: peekResult.error });
               continue;
             }
@@ -391,7 +416,8 @@ async function executeAcrossUpstreams(params) {
         }
         if ([408, 500, 502, 503, 504, 520, 522, 524].includes(res.status)) {
           failoverCount++; transientCount++;
-          reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: res.status, cooldownMs: isGeminiWeb ? antiBan.cooldownOn429Ms : CONFIG.COOLDOWN_TRANSIENT_BASE_MS, error: `HTTP ${res.status}` });
+          const transientCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
+          reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: res.status, cooldownMs: transientCd, error: `HTTP ${res.status}` });
           if (isGeminiWeb || attempt + 1 >= orderedKeys.length) {
             if (isGeminiWeb || uIdx + 1 < candidateUpstreams.length || transientCount > CONFIG.TRANSIENT_RETRIES) break;
             await sleep(Math.min(CONFIG.RETRY_BASE_DELAY_MS * Math.pow(2, transientCount - 1) + Math.floor(Math.random() * 200), 3500));
@@ -404,7 +430,8 @@ async function executeAcrossUpstreams(params) {
         failoverCount++; transientCount++;
         const msg = err?.message || String(err);
         errorSummary = `Network/Timeout (${upstream.name}): ${msg}`;
-        reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: 504, cooldownMs: isGeminiWeb ? antiBan.cooldownOn429Ms : CONFIG.COOLDOWN_TRANSIENT_BASE_MS, error: msg.slice(0, 80) });
+        const netCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
+        reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: 504, cooldownMs: netCd, error: msg.slice(0, 80) });
         if (isGeminiWeb || attempt + 1 >= orderedKeys.length) {
           if (isGeminiWeb || uIdx + 1 < candidateUpstreams.length || transientCount > CONFIG.TRANSIENT_RETRIES) break;
           await sleep(Math.min(CONFIG.RETRY_BASE_DELAY_MS * transientCount, 2500));
@@ -497,6 +524,19 @@ async function inspectJson200ForSoftError(res) {
 // ============================================================================
 // ROUTING, ALIASING & PROTOCOL CONVERSION
 // ============================================================================
+function normalizeRoutingConfig(raw) {
+  const mode = ["auto", "round_robin", "only"].includes(raw?.mode) ? raw.mode : "auto";
+  const onlyUpstream = mode === "only" ? String(raw?.onlyUpstream || "").trim() : "";
+  const modelOverrides = {};
+  if (raw?.modelOverrides && typeof raw.modelOverrides === "object" && !Array.isArray(raw.modelOverrides)) {
+    for (const [k, v] of Object.entries(raw.modelOverrides)) {
+      const val = String(v || "").trim();
+      if (k && val) modelOverrides[String(k)] = val;
+    }
+  }
+  return { mode: (mode === "only" && !onlyUpstream) ? "auto" : mode, onlyUpstream, modelOverrides };
+}
+
 function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, bodyJson, effectiveModel, isNativeResponsesRoute, isChatCompletionsRoute, isAnthropicRoute, clientStreamRequested, strictSanitize }) {
   const apiType = resolveApiType(upstream);
   const isResponsesOnly = apiType === "responses";
@@ -536,7 +576,20 @@ function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, 
   return { targetSubPath, responseMode, outgoingBodyText };
 }
 
-function buildCandidateUpstreams(upstreamConfig, detectedName, realModelName) {
+function buildCandidateUpstreams(upstreamConfig, detectedName, realModelName, routing = DEFAULT_ROUTING_CONFIG, rrIndex = 0) {
+  const r = normalizeRoutingConfig(routing);
+
+  if (r.mode === "only" && r.onlyUpstream) {
+    const target = upstreamConfig.find((u) => String(u.name || "").toLowerCase() === r.onlyUpstream.toLowerCase());
+    if (target) return [target];
+  }
+
+  if (r.mode === "round_robin" && upstreamConfig.length > 1) {
+    const sorted = [...upstreamConfig].sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+    const start = Math.abs(Number(rrIndex || 0)) % sorted.length;
+    return [...sorted.slice(start), ...sorted.slice(0, start)];
+  }
+
   const ordered = [], added = new Set();
   const pushUnique = (u) => { if (u && !added.has(u.name)) { added.add(u.name); ordered.push(u); } };
   let primary = detectedName ? upstreamConfig.find((u) => String(u.name || "").toLowerCase() === detectedName.toLowerCase()) : null;
@@ -1045,7 +1098,6 @@ async function collectResponsesFromSSE(reader, fallbackModel, abortController) {
     }
   } catch (e) { abortController?.abort(e); }
   if (completed) {
-    // Một số upstream gửi response.completed với output rỗng: bù phần chữ và tool đã nhận qua delta.
     const out = Array.isArray(completed.output) ? completed.output : [];
     const hasText = out.some((it) => it?.type === "message" && Array.isArray(it.content) && it.content.some((c) => c && (c.type === "output_text" || c.type === "text") && c.text));
     const hasCalls = out.some((it) => it?.type === "function_call");
@@ -1177,12 +1229,27 @@ async function syncLocalStateFromDO(env, force = false) {
       localState.keyHealth = s.keyHealth || {};
       localState.geminiDaily = s.geminiDaily || { date: getTodayVN(), counts: {} };
       localState.geminiCookies = s.geminiCookies || {};
+      localState.routing = normalizeRoutingConfig(s.routing);
       localState.stats = s.stats || localState.stats;
       localState.virtualKeys = s.virtualKeys || {};
       localState.logs = s.logs || [];
       localState.syncedAt = Date.now();
     }
   } catch {}
+}
+
+async function getNextRoundRobinIndex(env) {
+  const stub = getDOStub(env);
+  if (!stub) return { index: localRrCounter++, routing: localState.routing };
+  try {
+    const r = await stub.fetch("https://do.internal/next-rr", { method: "POST" });
+    if (r.ok) {
+      const d = await r.json();
+      if (d.routing) localState.routing = normalizeRoutingConfig(d.routing);
+      return { index: Number(d.index || 0), routing: localState.routing };
+    }
+  } catch {}
+  return { index: localRrCounter++, routing: localState.routing };
 }
 
 async function checkVirtualKeyRpm(env, token, rpmLimit) {
@@ -1238,7 +1305,7 @@ function applyLogToState(target, entry) {
 }
 
 // ============================================================================
-// DURABLE OBJECT: GatewayState (Locks, Pacing, Persistence, Threads, FAQ Cache)
+// DURABLE OBJECT: GatewayState (Locks, Pacing, Persistence, Routing, Threads)
 // ============================================================================
 export class GatewayState {
   constructor(state, env) {
@@ -1247,11 +1314,13 @@ export class GatewayState {
       keyHealth: {},
       geminiDaily: { date: getTodayVN(), counts: {} },
       geminiCookies: {},
-      geminiSessions: {}, // Lưu bền SNlM0e/bl/fsid trong Storage (6h TTL)
+      geminiSessions: {},
+      routing: { ...DEFAULT_ROUTING_CONFIG, modelOverrides: {} },
       stats: { requests: 0, success: 0, errors: 0, failovers: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
       virtualKeys: {},
       logs: []
     };
+    this.rrCounter = 0;
     this.rpmBuckets = new Map();
     this.geminiBusy = new Map();
     this.geminiThreads = new Map();
@@ -1267,6 +1336,7 @@ export class GatewayState {
         geminiDaily: s.geminiDaily || { date: getTodayVN(), counts: {} },
         geminiCookies: s.geminiCookies || {},
         geminiSessions: s.geminiSessions || {},
+        routing: normalizeRoutingConfig(s.routing),
         stats: s.stats || this.data.stats,
         virtualKeys: s.virtualKeys || {},
         logs: Array.isArray(s.logs) ? s.logs : []
@@ -1303,7 +1373,20 @@ export class GatewayState {
       for (const [k, v] of Object.entries(this.data.geminiCookies || {})) {
         safeCookies[k] = { updatedAt: v.updatedAt || 0, source: v.source || "rotated", mask: maskApiKey(v.cookie || "") };
       }
-      return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
+      return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, routing: this.data.routing, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
+    }
+
+    if (path === "/set-routing" && request.method === "POST") {
+      const next = normalizeRoutingConfig(await request.json());
+      this.data.routing = next;
+      this.rrCounter = 0;
+      await this.flushIfNeeded(true);
+      return Response.json({ ok: true, routing: this.data.routing });
+    }
+
+    if (path === "/next-rr" && request.method === "POST") {
+      const idx = this.rrCounter++;
+      return Response.json({ index: idx, routing: this.data.routing });
     }
 
     if (path === "/report-key" && request.method === "POST") { applyKeyOutcomeToState(this.data, await request.json()); this.dirty = true; await this.flushIfNeeded(false); return Response.json({ ok: true }); }
@@ -1357,12 +1440,10 @@ export class GatewayState {
       this.data.logs = []; await this.flushIfNeeded(true); return Response.json({ ok: true });
     }
 
-    // Gemini Web Acquire (Lock + Pacing + Caps + Persisted Session/Cookie + Thread)
     if (path === "/gemini-web/acquire" && request.method === "POST") {
       return this.handleGeminiAcquire(await request.json());
     }
 
-    // Gemini Web Release (Unlock + Persist Cookie/Session + Save Thread/FAQ Cache)
     if (path === "/gemini-web/release" && request.method === "POST") {
       return this.handleGeminiRelease(await request.json());
     }
@@ -1389,7 +1470,6 @@ export class GatewayState {
 
     let busy = this.geminiBusy.get(keyId);
     if (!busy) { busy = { inFlight: false, lockedAt: 0, queueLen: 0, lastEndAt: 0, rpmTimestamps: [] }; this.geminiBusy.set(keyId, busy); }
-    // Tự giải phóng khóa nếu isolate trước bị crash quá 95 giây
     if (busy.inFlight && Date.now() - busy.lockedAt > 95000) busy.inFlight = false;
 
     busy.rpmTimestamps = busy.rpmTimestamps.filter((t) => t > now - 60000);
@@ -1496,6 +1576,7 @@ async function handleAdminRoute(request, env, url, rawPath) {
       const isGWeb = resolveApiType(u) === "gemini-web", ab = isGWeb ? resolveGeminiAntiBan(u) : null;
       return {
         name: u.name, apiType: resolveApiType(u), priority: u.priority ?? 100,
+        models: Array.isArray(u.models) ? u.models : [],
         keysCount: Array.isArray(u.keys) ? u.keys.length : 0, fallbacks: u.fallbackUpstreams || [],
         keys: (Array.isArray(u.keys) ? u.keys.filter(Boolean) : []).map((k) => {
           const keyId = makeKeyId(u.name, k), h = localState.keyHealth[keyId] || {}, cm = localState.geminiCookies?.[keyId];
@@ -1503,7 +1584,20 @@ async function handleAdminRoute(request, env, url, rawPath) {
         })
       };
     });
-    return jsonResponse({ version: CONFIG.VERSION, now: Date.now(), storageMode: stub ? "Durable Object (Global)" : "Local", kvEnabled: Boolean(env.GATEWAY_KV), aliases: parseModelAliases(env.MODEL_ALIASES), upstreams, stats: localState.stats, virtualKeys: localState.virtualKeys, logs: localState.logs });
+    return jsonResponse({ version: CONFIG.VERSION, now: Date.now(), storageMode: stub ? "Durable Object (Global)" : "Local", kvEnabled: Boolean(env.GATEWAY_KV), aliases: parseModelAliases(env.MODEL_ALIASES), routing: localState.routing, upstreams, stats: localState.stats, virtualKeys: localState.virtualKeys, logs: localState.logs });
+  }
+
+  if (rawPath === "/admin/api/routing" && request.method === "POST") {
+    const body = await request.json();
+    const next = normalizeRoutingConfig(body);
+    if (stub) {
+      const r = await stub.fetch("https://do.internal/set-routing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
+      const data = await r.json();
+      await syncLocalStateFromDO(env, true);
+      return jsonResponse(data, r.status);
+    }
+    localState.routing = next;
+    return jsonResponse({ ok: true, routing: localState.routing });
   }
 
   if (rawPath === "/admin/api/models" && request.method === "GET") {
@@ -1573,21 +1667,22 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
 }
 
 function renderAdminHTML() {
-  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.4.2</title><style>
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.5.0</title><style>
 :root{--bg:#0b0f17;--card:#121826;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#3b82f6;--red:#ef4444}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--border);flex-wrap:wrap;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}.badge{font-size:11px;padding:3px 8px;border-radius:999px;font-weight:600;background:#1e293b;color:#93c5fd}.badge.ok{background:#064e3b;color:#6ee7b7}.badge.warn{background:#78350f;color:#fcd34d}.badge.err{background:#7f1d1d;color:#fca5a5}main{max-width:1360px;margin:0 auto;padding:20px;display:grid;gap:16px}.tabs{display:flex;gap:8px;border-bottom:1px solid var(--border);padding-bottom:10px}.tab-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600}.tab-btn.active{background:#1e293b;border-color:#334155;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.up-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}.up-card{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:12px}.stat-label{color:var(--muted);font-size:12px;margin-bottom:6px}.stat-val{font-size:24px;font-weight:700}.stat-sub{color:var(--muted);font-size:12px;margin-top:4px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px}.head h2{margin:0;font-size:15px}button{background:#1f2937;color:var(--text);border:1px solid #374151;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}button:hover{background:#374151}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:#7f1d1d;border-color:#991b1b;color:#fecaca}input,select{background:#0f172a;color:var(--text);border:1px solid #334155;padding:7px 10px;border-radius:6px;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;text-transform:uppercase}.mono{font-family:ui-monospace,monospace;font-size:12px}.wrap{overflow-x:auto}#loginBox{max-width:380px;margin:100px auto;text-align:center}.acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.stack{display:grid;gap:16px}.hidden{display:none!important}#toast{position:fixed;bottom:20px;right:20px;background:#065f46;color:#ecfdf5;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none}#toast.show{opacity:1}
 </style></head><body>
-<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.4.2 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
-<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.4.2</span> <span id="storageBadge" class="badge">...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
+<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.5.0 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
+<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.5.0</span> <span id="storageBadge" class="badge">...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
 <main><div class="tabs"><button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">📊 Tổng quan & Keys</button><button id="tabBtn-models" class="tab-btn" onclick="switchTab('models')">🤖 Models API <span id="modelsCountBadge" class="badge">-</span></button></div>
 <div id="tab-overview" class="stack">
 <div class="grid"><div class="card"><div class="stat-label">Tổng Requests</div><div class="stat-val" id="stReq">0</div><div class="stat-sub" id="stRate">Success: 100%</div></div><div class="card"><div class="stat-label">Failovers đã cứu</div><div class="stat-val" id="stFailover">0</div><div class="stat-sub" id="stErr">Errors: 0</div></div><div class="card"><div class="stat-label">Tokens</div><div class="stat-val" id="stTok">0</div><div class="stat-sub" id="stCache">In/Out/Cache</div></div><div class="card"><div class="stat-label">Keys / Cookies</div><div class="stat-val" id="stKeys">0/0</div><div class="stat-sub" id="stKv">KV: Off</div></div></div>
+<div class="card"><div class="head"><div><h2>🎛️ Chế độ điều phối Upstream & Model</h2><div id="routingDesc" style="color:var(--muted);font-size:12px;margin-top:3px">Đang tải...</div></div><span id="routingBadge" class="badge ok">AUTO</span></div><div id="routingModeBtns" class="acts" style="margin-bottom:12px"></div><div id="routingModelOverrides" class="up-grid" style="margin-bottom:0"></div></div>
 <div class="card"><div class="head"><h2>🔑 Sức khỏe Key, Anti-Ban RPD & Hot-Swap Cookie</h2></div><div class="wrap"><table><thead><tr><th>Upstream</th><th>Key / Cookie</th><th>Trạng thái</th><th>Hôm nay</th><th>TTFB</th><th>OK/Lỗi</th><th>Lỗi gần nhất</th><th>Thao tác</th></tr></thead><tbody id="keysTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>🎟️ Virtual Keys</h2><div class="acts"><input id="vkName" placeholder="Tên (vd: daitailoc-web)"><input id="vkRpm" type="number" min="0" value="30" style="width:80px"><button class="primary" onclick="createVK()">+ Tạo Key</button></div></div><div class="wrap"><table><thead><tr><th>Tên</th><th>Token</th><th>RPM</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody id="vkTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>📜 Request Logs (100 gần nhất)</h2></div><div class="wrap"><table><thead><tr><th>Giờ</th><th>Client</th><th>Model</th><th>Upstream</th><th>Key</th><th>Status</th><th>TTFB</th><th>Tokens</th><th>Mode / Lỗi</th></tr></thead><tbody id="logsTbody"></tbody></table></div></div>
 </div>
 <div id="tab-models" class="stack hidden"><div class="card"><div class="head"><div><h2>🤖 Models API</h2><div id="modelsMeta" style="color:var(--muted);font-size:12px"></div></div><div class="acts"><select id="modelUpstreamFilter" onchange="renderModelsTable()"><option value="ALL">Tất cả</option></select><input id="modelSearchInput" placeholder="Tìm model..." oninput="renderModelsTable()"><button id="btnFetchModels" class="primary" onclick="loadAdminModels(true)">⚡ Fetch Live</button></div></div><div id="upstreamModelsCards" class="up-grid"></div><div class="wrap"><table><thead><tr><th>#</th><th>Raw ID</th><th>Display ID</th><th>Upstream</th><th>Nguồn</th><th>Copy</th></tr></thead><tbody id="modelsTbody"></tbody></table></div></div></div>
 </main></div><div id="toast">Đã copy!</div><script>
-let ADMIN_KEY=sessionStorage.getItem("gw_admin_key")||"",pollTimer=null,cachedModelsData=null;
+let ADMIN_KEY=sessionStorage.getItem("gw_admin_key")||"",pollTimer=null,cachedModelsData=null,currentRouting={mode:"auto",onlyUpstream:"",modelOverrides:{}},lastRoutingKey="";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),fmt=n=>Number(n||0).toLocaleString("en-US");
 function toast(m){const e=document.getElementById("toast");e.textContent=m;e.classList.add("show");clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove("show"),2000);}
 function copyAttr(b){navigator.clipboard.writeText(b.dataset.copy||"").then(()=>toast("Đã copy: "+b.dataset.copy));}
@@ -1598,7 +1693,30 @@ function logout(){sessionStorage.removeItem("gw_admin_key");location.reload();}
 async function loadState(){try{const r=await api("/admin/api/state");if(!r.ok)return false;renderState(await r.json());return true;}catch{return false;}}
 async function loadAdminModels(rf){const b=document.getElementById("btnFetchModels");b.disabled=true;try{const r=await api("/admin/api/models"+(rf?"?refresh=1":""));if(!r.ok)return;cachedModelsData=await r.json();document.getElementById("modelsCountBadge").textContent=cachedModelsData.totalModels||0;document.getElementById("modelsMeta").textContent="Tổng "+(cachedModelsData.totalModels||0)+" models";const s=document.getElementById("modelUpstreamFilter");s.innerHTML='<option value="ALL">Tất cả</option>'+(cachedModelsData.upstreams||[]).map(u=>'<option value="'+esc(u.name)+'">'+esc(u.name)+' ('+u.count+')</option>').join("");document.getElementById("upstreamModelsCards").innerHTML=(cachedModelsData.upstreams||[]).map(u=>'<div class="up-card"><b>'+esc(u.name)+'</b> <span class="badge '+(u.status==="live"?"ok":"warn")+'">'+u.status+'</span><div class="mono" style="color:var(--muted)">'+esc(u.baseUrl)+'</div><div style="font-size:12px;margin-top:6px">Models: <b>'+u.count+'</b> | '+u.latencyMs+'ms</div></div>').join("");renderModelsTable();}finally{b.disabled=false;}}
 function renderModelsTable(){const up=document.getElementById("modelUpstreamFilter").value,q=document.getElementById("modelSearchInput").value.trim().toLowerCase();const list=(cachedModelsData?.models||[]).filter(m=>(up==="ALL"||m.upstream===up)&&(!q||m.rawId.toLowerCase().includes(q)||m.displayId.toLowerCase().includes(q)));document.getElementById("modelsTbody").innerHTML=list.map((m,i)=>'<tr><td class="mono">'+(i+1)+'</td><td class="mono"><b>'+esc(m.rawId)+'</b></td><td class="mono">'+esc(m.displayId)+'</td><td>'+esc(m.upstream)+'</td><td><span class="badge ok">'+m.source+'</span></td><td><button data-copy="'+esc(m.displayId)+'" onclick="copyAttr(this)">Copy</button></td></tr>').join("")||'<tr><td colspan="6">Trống</td></tr>';}
+function renderRoutingUI(d){
+  currentRouting=d.routing||{mode:"auto",onlyUpstream:"",modelOverrides:{}};
+  const rBadge=document.getElementById("routingBadge"),rDesc=document.getElementById("routingDesc"),ups=d.upstreams||[];
+  if(currentRouting.mode==="round_robin"){rBadge.className="badge warn";rBadge.textContent="ROUND-ROBIN";rDesc.textContent="Chia luân phiên 1-1 giữa các upstream (lỗi bên nào tự dự phòng bên còn lại).";}
+  else if(currentRouting.mode==="only"&&currentRouting.onlyUpstream){rBadge.className="badge ok";rBadge.textContent="ONLY: "+currentRouting.onlyUpstream;rDesc.textContent="Ép 100% request chạy qua "+currentRouting.onlyUpstream+" (không fallback; Gemini tự xếp hàng chờ nếu trùng nhịp).";}
+  else{rBadge.className="badge ok";rBadge.textContent="AUTO";rDesc.textContent="Ưu tiên theo priority trong UPSTREAM_CONFIG (mặc định Gemini trước, bận/lỗi tự fallback).";}
+  const rKey=JSON.stringify({r:currentRouting,u:ups.map(x=>[x.name,x.models||[]])});
+  if(rKey===lastRoutingKey)return;
+  lastRoutingKey=rKey;
+  let btns='<button class="'+(currentRouting.mode==="auto"?"primary":"")+'" data-mode="auto" data-up="" onclick="setRoutingBtn(this)">⚡ Ưu tiên mặc định (Auto)</button>';
+  if(ups.length>1)btns+='<button class="'+(currentRouting.mode==="round_robin"?"primary":"")+'" data-mode="round_robin" data-up="" onclick="setRoutingBtn(this)">🔄 Luân phiên cả 2 (Round-Robin)</button>';
+  for(const u of ups){const act=currentRouting.mode==="only"&&currentRouting.onlyUpstream===u.name;btns+='<button class="'+(act?"primary":"")+'" data-mode="only" data-up="'+esc(u.name)+'" onclick="setRoutingBtn(this)">🎯 Chỉ '+esc(u.name)+'</button>';}
+  document.getElementById("routingModeBtns").innerHTML=btns;
+  document.getElementById("routingModelOverrides").innerHTML=ups.map(u=>{
+    const sel=(currentRouting.modelOverrides||{})[u.name]||"";
+    const opts=['<option value="">Theo client (mặc định)</option>'].concat((u.models||[]).map(m=>'<option value="'+esc(m)+'"'+(sel===m?' selected':'')+'>'+esc(m)+'</option>')).join("");
+    return '<div class="up-card"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Model ép dùng cho <b style="color:var(--text)">'+esc(u.name)+'</b></div><select style="width:100%" data-up="'+esc(u.name)+'" onchange="setModelOverrideEl(this)">'+opts+'</select></div>';
+  }).join("");
+}
+async function saveRouting(next){const r=await api("/admin/api/routing",{method:"POST",body:JSON.stringify(next)});const d=await r.json();if(d.ok){lastRoutingKey="";toast("Đã cập nhật chế độ chạy!");loadState();}else alert(d.error||"Lỗi lưu chế độ");}
+function setRoutingBtn(b){saveRouting({mode:b.dataset.mode||"auto",onlyUpstream:b.dataset.up||"",modelOverrides:currentRouting.modelOverrides||{}});}
+function setModelOverrideEl(el){const ov=Object.assign({},currentRouting.modelOverrides||{});if(el.value)ov[el.dataset.up]=el.value;else delete ov[el.dataset.up];saveRouting({mode:currentRouting.mode||"auto",onlyUpstream:currentRouting.onlyUpstream||"",modelOverrides:ov});}
 function renderState(d){document.getElementById("verBadge").textContent="v"+d.version;document.getElementById("storageBadge").textContent=d.storageMode;const st=d.stats||{};document.getElementById("stReq").textContent=fmt(st.requests);document.getElementById("stRate").textContent="Success: "+(st.requests?((st.success/st.requests)*100).toFixed(1):"100.0")+"%";document.getElementById("stFailover").textContent=fmt(st.failovers);document.getElementById("stErr").textContent="Errors: "+fmt(st.errors);document.getElementById("stTok").textContent=fmt((st.inputTokens||0)+(st.outputTokens||0));document.getElementById("stCache").textContent="In "+fmt(st.inputTokens)+" | Out "+fmt(st.outputTokens)+" | Cache "+fmt(st.cachedTokens);document.getElementById("stKv").textContent="KV: "+(d.kvEnabled?"ON":"OFF");
+renderRoutingUI(d);
 let tot=0,ok=0,kr=[];for(const u of d.upstreams||[])for(const k of u.keys||[]){tot++;const rem=Math.max(0,Math.ceil((k.cooldownUntil-d.now)/1000));let b='<span class="badge ok">HEALTHY</span>';if(rem>0)b=rem>300?'<span class="badge err">COOLDOWN '+Math.ceil(rem/60)+'m</span>':'<span class="badge warn">COOLDOWN '+rem+'s</span>';else ok++;kr.push('<tr><td><b>'+esc(u.name)+'</b> <span class="badge">'+esc(u.apiType)+'</span></td><td class="mono">'+esc(k.keyMask)+(k.cookieSource==="admin-hotswap"?' <span class="badge ok">HOT</span>':'')+'</td><td>'+b+'</td><td class="mono">'+(k.apiType==="gemini-web"?(k.dailyUsed+'/'+k.dailyLimit):'-')+'</td><td class="mono">'+(k.ewmaTtfbMs?k.ewmaTtfbMs+'ms':'-')+'</td><td class="mono">'+k.okCount+'/'+k.errCount+'</td><td style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis">'+esc(k.lastError||'-')+'</td><td class="acts"><button data-id="'+esc(k.keyId)+'" onclick="resetKey(this.dataset.id)">Unblock</button>'+(k.apiType==="gemini-web"?'<button data-id="'+esc(k.keyId)+'" onclick="hotSwap(this.dataset.id)">🔄 Cookie</button>':'')+'</td></tr>');}
 document.getElementById("stKeys").textContent=ok+"/"+tot+" sống";document.getElementById("keysTbody").innerHTML=kr.join("")||'<tr><td colspan="8">Trống</td></tr>';
 document.getElementById("vkTbody").innerHTML=Object.entries(d.virtualKeys||{}).map(([t,v])=>'<tr><td><b>'+esc(v.name)+'</b></td><td class="mono">'+esc(t)+' <button data-copy="'+esc(t)+'" onclick="copyAttr(this)">Copy</button></td><td class="mono">'+(v.rpm||'∞')+'</td><td><span class="badge '+(v.enabled?'ok':'err')+'">'+(v.enabled?'ON':'OFF')+'</span></td><td class="acts"><button data-act="toggle" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Bật/Tắt</button><button class="danger" data-act="delete" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Xóa</button></td></tr>').join("")||'<tr><td colspan="5">Chưa có</td></tr>';
@@ -1700,8 +1818,9 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
   };
 }
 
-async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, model, chatPayload, signal }) {
-  const antiBan = resolveGeminiAntiBan(upstream);
+async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, model, chatPayload, signal, forceQueue = false }) {
+  const baseAntiBan = resolveGeminiAntiBan(upstream);
+  const antiBan = forceQueue ? { ...baseAntiBan, failFastOnBusy: false, maxConcurrentQueue: Math.max(baseAntiBan.maxConcurrentQueue || 2, 6) } : baseAntiBan;
   const tools = (!upstream?.disableToolEmulation && Array.isArray(chatPayload?.tools) && chatPayload.tools.length > 0 && chatPayload?.tool_choice !== "none") ? chatPayload.tools : [];
   const prepared = prepareGeminiPromptData(chatPayload, tools, antiBan.maxPromptChars);
   const sessionKey = String(chatPayload?.user || chatPayload?.prompt_cache_key || "").trim();
@@ -1710,7 +1829,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
   const modelHeader = upstream?.modelHeaders?.[model] || "";
   const stub = getDOStub(env);
 
-  // 1. Acquire lock, caps, pacing, persisted cookie & session from Durable Object
   let acq = { ok: true, cookie: cookieStr, session: null, reqId: Math.floor(100000 + Math.random() * 800000), convMeta: ["", "", ""], outgoingPrompt: prepared.fullPrompt, threadKey: "", faqCacheKey: "" };
   if (stub) {
     const acqRes = await stub.fetch("https://do.internal/gemini-web/acquire", {
@@ -1719,7 +1837,7 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       body: JSON.stringify({ keyId, fallbackCookie: cookieStr, model, sessionKey, prepared, antiBan }),
       signal
     });
-    if (!acqRes.ok) return acqRes; // Busy (503) hoặc Soft Cap (429) -> Fast-Failover
+    if (!acqRes.ok) return acqRes;
     acq = await acqRes.json();
     if (acq.cached) return buildCachedGeminiResponse(acq.cached, model, stream, antiBan.stripReasoning);
   }
@@ -1740,7 +1858,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
   };
 
   try {
-    // 2. Lấy SNlM0e từ Edge Isolate (hoặc PHP Relay) nếu chưa có session bền
     let usedCachedSession = Boolean(activeSession?.snlm0e);
     if (!usedCachedSession) {
       const sessRes = await fetchGeminiSessionFromEdge(activeCookie, ua, antiBan.sessionTtlMs, upstream, signal);
@@ -1775,7 +1892,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
     let gen = await sendGenerate(activeSession, acq.reqId);
     if (gen.setCookies.length > 0) activeCookie = mergeCookieHeader(activeCookie, gen.setCookies);
 
-    // Nếu dùng session cache cũ mà gặp 400 -> làm mới SNlM0e đúng 1 lần
     if (gen.status === 400 && usedCachedSession) {
       await gen.res.body?.cancel?.().catch(() => {});
       const sessRes = await fetchGeminiSessionFromEdge(activeCookie, ua, antiBan.sessionTtlMs, upstream, signal);
@@ -1789,7 +1905,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       if (gen.setCookies.length > 0) activeCookie = mergeCookieHeader(activeCookie, gen.setCookies);
     }
 
-    // Bắt ngay redirect sang /sorry/ hoặc trang đăng nhập
     if (gen.status >= 300 && gen.status < 400) {
       await gen.res.body?.cancel?.().catch(() => {});
       const isSorry = /google\.com\/sorry/i.test(gen.location);
@@ -1806,7 +1921,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       return Response.json({ error: { message: `Gemini Web HTTP ${gen.status}: ${errSnippet}`, type: "gemini_web_upstream_error" } }, { status: gen.status >= 400 ? gen.status : 502 });
     }
 
-    // Non-streaming
     if (!stream) {
       const rawText = await gen.res.text();
       if (/google\.com\/sorry|unusual traffic/i.test(rawText.slice(0, 4000))) {
@@ -1825,7 +1939,6 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       return Response.json({ id: `chatcmpl_gweb_${Date.now()}`, object: "chat.completion", created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: msg, finish_reason: toolCalls.length ? "tool_calls" : "stop" }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
     }
 
-    // Streaming -> OpenAI Chat Completions SSE
     const encoder = new TextEncoder(), decoder = new TextDecoder(), reader = gen.res.body.getReader();
     const chatId = `chatcmpl_gweb_${Date.now()}`, created = Math.floor(Date.now() / 1000);
     const hasTools = tools.length > 0;

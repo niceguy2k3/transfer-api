@@ -1596,17 +1596,34 @@ async function handleAdminRoute(request, env, url, rawPath) {
     return jsonResponse({ version: CONFIG.VERSION, now: Date.now(), storageMode: stub ? "Durable Object (Global)" : "Local", kvEnabled: Boolean(env.GATEWAY_KV), aliases: parseModelAliases(env.MODEL_ALIASES), routing: localState.routing, upstreams, stats: localState.stats, virtualKeys: localState.virtualKeys, logs: localState.logs });
   }
 
-  if (rawPath === "/admin/api/routing" && request.method === "POST") {
-    const body = await request.json();
-    const next = normalizeRoutingConfig(body);
-    if (stub) {
-      const r = await stub.fetch("https://do.internal/set-routing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
-      const data = await r.json();
-      await syncLocalStateFromDO(env, true);
-      return jsonResponse(data, r.status);
+if (rawPath === "/admin/api/routing" && request.method === "POST") {
+    try {
+      const body = await request.json();
+      const next = normalizeRoutingConfig(body);
+      if (stub) {
+        const r = await stub.fetch("https://do.internal/set-routing", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next)
+        });
+        const rawText = await r.text();
+        let data = null;
+        try { data = JSON.parse(rawText); } catch {}
+        if (!r.ok || !data) {
+          return jsonResponse({
+            ok: false,
+            error: data?.error || `DO /set-routing trả HTTP ${r.status}: ${rawText.slice(0, 180)}`
+          }, 500);
+        }
+        localState.routing = normalizeRoutingConfig(data.routing || next);
+        await syncLocalStateFromDO(env, true);
+        return jsonResponse(data, 200);
+      }
+      localState.routing = next;
+      return jsonResponse({ ok: true, routing: localState.routing });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: `Worker /admin/api/routing error: ${err?.message || err}` }, 500);
     }
-    localState.routing = next;
-    return jsonResponse({ ok: true, routing: localState.routing });
   }
 
   if (rawPath === "/admin/api/models" && request.method === "GET") {
@@ -1721,7 +1738,7 @@ function renderRoutingUI(d){
     return '<div class="up-card"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Model ép dùng cho <b style="color:var(--text)">'+esc(u.name)+'</b></div><select style="width:100%" data-up="'+esc(u.name)+'" onchange="setModelOverrideEl(this)">'+opts+'</select></div>';
   }).join("");
 }
-async function saveRouting(next){const r=await api("/admin/api/routing",{method:"POST",body:JSON.stringify(next)});const d=await r.json();if(d.ok){lastRoutingKey="";toast("Đã cập nhật chế độ chạy!");loadState();}else alert(d.error||"Lỗi lưu chế độ");}
+async function saveRouting(next){const r=await api("/admin/api/routing",{method:"POST",body:JSON.stringify(next)});const txt=await r.text();let d=null;try{d=JSON.parse(txt);}catch{}if(r.ok&&d&&d.ok){lastRoutingKey="";toast("Đã cập nhật chế độ chạy!");loadState();}else alert((d&&d.error)||("HTTP "+r.status+": "+txt.slice(0,180)));}
 function setRoutingBtn(b){saveRouting({mode:b.dataset.mode||"auto",onlyUpstream:b.dataset.up||"",modelOverrides:currentRouting.modelOverrides||{}});}
 function setModelOverrideEl(el){const ov=Object.assign({},currentRouting.modelOverrides||{});if(el.value)ov[el.dataset.up]=el.value;else delete ov[el.dataset.up];saveRouting({mode:currentRouting.mode||"auto",onlyUpstream:currentRouting.onlyUpstream||"",modelOverrides:ov});}
 function renderState(d){document.getElementById("verBadge").textContent="v"+d.version;document.getElementById("storageBadge").textContent=d.storageMode;const st=d.stats||{};document.getElementById("stReq").textContent=fmt(st.requests);document.getElementById("stRate").textContent="Success: "+(st.requests?((st.success/st.requests)*100).toFixed(1):"100.0")+"%";document.getElementById("stFailover").textContent=fmt(st.failovers);document.getElementById("stErr").textContent="Errors: "+fmt(st.errors);document.getElementById("stTok").textContent=fmt((st.inputTokens||0)+(st.outputTokens||0));document.getElementById("stCache").textContent="In "+fmt(st.inputTokens)+" | Out "+fmt(st.outputTokens)+" | Cache "+fmt(st.cachedTokens);document.getElementById("stKv").textContent="KV: "+(d.kvEnabled?"ON":"OFF");

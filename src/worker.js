@@ -1327,20 +1327,25 @@ export class GatewayState {
     this.geminiFaqCache = new Map();
   }
 
-  async ensureLoaded() {
+async ensureLoaded() {
     if (this.loaded) return;
-    const s = await this.state.storage.get("gateway_state_v3");
+    const [s, savedRouting] = await Promise.all([
+      this.state.storage.get("gateway_state_v3").catch(() => null),
+      this.state.storage.get("gateway_routing_v3").catch(() => null)
+    ]);
     if (s && typeof s === "object") {
       this.data = {
         keyHealth: s.keyHealth || {},
         geminiDaily: s.geminiDaily || { date: getTodayVN(), counts: {} },
         geminiCookies: s.geminiCookies || {},
         geminiSessions: s.geminiSessions || {},
-        routing: normalizeRoutingConfig(s.routing),
+        routing: normalizeRoutingConfig(savedRouting || s.routing),
         stats: s.stats || this.data.stats,
         virtualKeys: s.virtualKeys || {},
         logs: Array.isArray(s.logs) ? s.logs : []
       };
+    } else if (savedRouting) {
+      this.data.routing = normalizeRoutingConfig(savedRouting);
     }
     this.ensureDailyBucket();
     this.loaded = true;
@@ -1376,12 +1381,16 @@ export class GatewayState {
       return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, routing: this.data.routing, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
     }
 
-    if (path === "/set-routing" && request.method === "POST") {
-      const next = normalizeRoutingConfig(await request.json());
-      this.data.routing = next;
-      this.rrCounter = 0;
-      await this.flushIfNeeded(true);
-      return Response.json({ ok: true, routing: this.data.routing });
+if (path === "/set-routing" && request.method === "POST") {
+      try {
+        const next = normalizeRoutingConfig(await request.json());
+        this.data.routing = next;
+        this.rrCounter = 0;
+        await this.state.storage.put("gateway_routing_v3", this.data.routing);
+        return Response.json({ ok: true, routing: this.data.routing });
+      } catch (err) {
+        return Response.json({ ok: false, error: `DO set-routing error: ${err?.message || err}` }, { status: 500 });
+      }
     }
 
     if (path === "/next-rr" && request.method === "POST") {

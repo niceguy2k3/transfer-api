@@ -1945,9 +1945,18 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
     }
 
     if (gen.status < 200 || gen.status >= 300 || !gen.res.body) {
-      const errSnippet = await gen.res.text().then((t) => t.slice(0, 200)).catch(() => "");
+      const rawErr = await gen.res.text().catch(() => "");
+      const cleanErr = rawErr
+        .replace(/<style[\s\S]*?<\/style>/gi, "")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
       releaseDO({ clearSession: gen.status === 401 || gen.status === 403 || gen.status === 405 });
-      return Response.json({ error: { message: `Gemini Web HTTP ${gen.status}: ${errSnippet}`, type: "gemini_web_upstream_error" } }, { status: gen.status >= 400 ? gen.status : 502 });
+      return Response.json(
+        { error: { message: `Gemini Web HTTP ${gen.status} [bl=${activeSession?.bl ? "ok" : "EMPTY"}, cached=${usedCachedSession}]: ${cleanErr}`, type: "gemini_web_upstream_error" } },
+        { status: gen.status >= 400 ? gen.status : 502 }
+      );
     }
 
     if (!stream) {

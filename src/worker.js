@@ -414,7 +414,7 @@ async function executeAcrossUpstreams(params) {
           }
           continue;
         }
-        if ([408, 500, 502, 503, 504, 520, 522, 524].includes(res.status)) {
+        if ([405, 408, 500, 502, 503, 504, 520, 522, 524].includes(res.status)) {
           failoverCount++; transientCount++;
           const transientCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
           reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: res.status, cooldownMs: transientCd, error: `HTTP ${res.status}` });
@@ -1832,7 +1832,7 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
     return { error: "Google trả trang CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
   }
   const snlm0e = html.match(/"SNlM0e":"([^"]+)"/)?.[1] || "";
-  const bl = html.match(/"cfb2h":"([^"]+)"/)?.[1] || "";
+  const bl = html.match(/"cfb2h":"([^"]+)"/)?.[1] || html.match(/(boq_assistant-bard-web-server_[a-zA-Z0-9._-]+)/)?.[1] || "";
   const fsid = html.match(/"FdrFJe":"([^"]+)"/)?.[1] || "";
   if (!snlm0e) {
     return { error: `Không lấy được SNlM0e (HTTP ${lastStatus}, url=${targetUrl.slice(0, 80)})`, status: 401, cookie: activeCookie };
@@ -1907,8 +1907,11 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
         "Accept": "*/*",
         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
         "Origin": "https://gemini.google.com",
-        "Referer": "https://gemini.google.com/",
+        "Referer": "https://gemini.google.com/app",
         "X-Same-Domain": "1",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
         "Cookie": activeCookie
       };
       if (modelHeader) headers["x-goog-ext-525001261-jspb"] = modelHeader;
@@ -1918,7 +1921,7 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
     let gen = await sendGenerate(activeSession, acq.reqId);
     if (gen.setCookies.length > 0) activeCookie = mergeCookieHeader(activeCookie, gen.setCookies);
 
-    if (gen.status === 400 && usedCachedSession) {
+    if ((gen.status === 400 || gen.status === 405) && usedCachedSession) {
       await gen.res.body?.cancel?.().catch(() => {});
       const sessRes = await fetchGeminiSessionFromEdge(activeCookie, ua, antiBan.sessionTtlMs, upstream, signal);
       if (sessRes.cookie) activeCookie = sessRes.cookie;
@@ -1943,7 +1946,7 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
 
     if (gen.status < 200 || gen.status >= 300 || !gen.res.body) {
       const errSnippet = await gen.res.text().then((t) => t.slice(0, 200)).catch(() => "");
-      releaseDO({ clearSession: gen.status === 401 || gen.status === 403 });
+      releaseDO({ clearSession: gen.status === 401 || gen.status === 403 || gen.status === 405 });
       return Response.json({ error: { message: `Gemini Web HTTP ${gen.status}: ${errSnippet}`, type: "gemini_web_upstream_error" } }, { status: gen.status >= 400 ? gen.status : 502 });
     }
 

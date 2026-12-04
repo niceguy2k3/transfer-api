@@ -1,5 +1,6 @@
 // ============================================================================
-// Cloudflare Worker AI Gateway v3.5.0 (Dynamic Routing + Anti-Ban Edition)
+// Cloudflare Worker AI Gateway v3.6.0
+// (Dynamic Routing + Anti-Ban + Full Admin CRUD + Cloudflare Auto-Deploy)
 // ============================================================================
 
 const CORS_HEADERS = {
@@ -10,7 +11,7 @@ const CORS_HEADERS = {
 };
 
 const CONFIG = {
-  VERSION: "3.5.0",
+  VERSION: "3.6.0",
   MAX_RETRY_KEYS_PER_UPSTREAM: 6,
   TRANSIENT_RETRIES: 2,
   RETRY_BASE_DELAY_MS: 400,
@@ -103,6 +104,7 @@ export default {
         auth_protected: Boolean(env.WORKER_AUTH_KEY),
         durable_object: Boolean(env.GATEWAY_STATE),
         kv_cache: Boolean(env.GATEWAY_KV),
+        cf_auto_deploy: Boolean(env.CF_API_TOKEN && env.CF_ACCOUNT_ID && env.CF_SCRIPT_NAME),
         aliases_count: Object.keys(modelAliases).length,
         routing: localState.routing,
         upstreams: upstreamConfig.map((u) => ({
@@ -1215,6 +1217,67 @@ async function authenticateRequest(clientKey, env) {
 function getAdminSecret(env) { return env.ADMIN_KEY ? String(env.ADMIN_KEY).trim() : (env.WORKER_AUTH_KEY ? String(env.WORKER_AUTH_KEY).split(",")[0].trim() : ""); }
 
 // ============================================================================
+// CLOUDFLARE AUTO-DEPLOY HELPER (SYNC SECRETS: UPSTREAM_CONFIG & MODEL_ALIASES)
+// ============================================================================
+async function syncSecretToCloudflare(env, secretName, secretValue) {
+  if (!env.CF_API_TOKEN || !env.CF_ACCOUNT_ID || !env.CF_SCRIPT_NAME) {
+    return { synced: false, skipped: true, reason: "Chưa cấu hình đủ CF_API_TOKEN, CF_ACCOUNT_ID, CF_SCRIPT_NAME" };
+  }
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CF_ACCOUNT_ID)}/workers/scripts/${encodeURIComponent(env.CF_SCRIPT_NAME)}/secrets`;
+  const textVal = typeof secretValue === "string" ? secretValue : JSON.stringify(secretValue);
+  try {
+    const res = await fetch(url, {
+      method: "PUT",
+      headers: {
+        "Authorization": `Bearer ${env.CF_API_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        name: secretName,
+        text: textVal,
+        type: "secret_text"
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      const errMsg = data?.errors?.[0]?.message || JSON.stringify(data?.errors || data).slice(0, 200);
+      return { synced: false, skipped: false, error: `Cloudflare API HTTP ${res.status}: ${errMsg}` };
+    }
+    return { synced: true, skipped: false };
+  } catch (err) {
+    return { synced: false, skipped: false, error: err?.message || String(err) };
+  }
+}
+
+function replaceKeyInUpstreamConfig(configArray, keyId, newKeyValue) {
+  for (const u of configArray || []) {
+    if (!Array.isArray(u.keys)) continue;
+    for (let i = 0; i < u.keys.length; i++) {
+      if (makeKeyId(u.name, u.keys[i]) === keyId) {
+        u.keys[i] = newKeyValue;
+        return { found: true, upstream: u, index: i, newKeyId: makeKeyId(u.name, newKeyValue) };
+      }
+    }
+  }
+  return { found: false };
+}
+
+function validateUpstreamList(list) {
+  if (!Array.isArray(list) || list.length === 0) return "UPSTREAM_CONFIG phải là mảng JSON không rỗng!";
+  const names = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const u = list[i];
+    if (!u || typeof u !== "object") return `Phần tử #${i + 1} không hợp lệ.`;
+    const name = String(u.name || "").trim();
+    if (!name) return `Upstream #${i + 1} thiếu trường 'name'.`;
+    if (names.has(name.toLowerCase())) return `Trùng tên upstream '${name}'.`;
+    names.add(name.toLowerCase());
+    if (!String(u.baseUrl || "").trim()) return `Upstream '${name}' thiếu trường 'baseUrl'.`;
+  }
+  return "";
+}
+
+// ============================================================================
 // DURABLE OBJECT COMMUNICATION & STATE
 // ============================================================================
 function getDOStub(env) { return env.GATEWAY_STATE ? env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName("global-gateway-v3")) : null; }
@@ -1305,7 +1368,7 @@ function applyLogToState(target, entry) {
 }
 
 // ============================================================================
-// DURABLE OBJECT: GatewayState (Locks, Pacing, Persistence, Routing, Threads)
+// DURABLE OBJECT: GatewayState
 // ============================================================================
 export class GatewayState {
   constructor(state, env) {
@@ -1327,7 +1390,7 @@ export class GatewayState {
     this.geminiFaqCache = new Map();
   }
 
-async ensureLoaded() {
+  async ensureLoaded() {
     if (this.loaded) return;
     const [s, savedRouting] = await Promise.all([
       this.state.storage.get("gateway_state_v3").catch(() => null),
@@ -1381,7 +1444,7 @@ async ensureLoaded() {
       return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, routing: this.data.routing, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
     }
 
-if (path === "/set-routing" && request.method === "POST") {
+    if (path === "/set-routing" && request.method === "POST") {
       try {
         const next = normalizeRoutingConfig(await request.json());
         this.data.routing = next;
@@ -1593,10 +1656,89 @@ async function handleAdminRoute(request, env, url, rawPath) {
         })
       };
     });
-    return jsonResponse({ version: CONFIG.VERSION, now: Date.now(), storageMode: stub ? "Durable Object (Global)" : "Local", kvEnabled: Boolean(env.GATEWAY_KV), aliases: parseModelAliases(env.MODEL_ALIASES), routing: localState.routing, upstreams, stats: localState.stats, virtualKeys: localState.virtualKeys, logs: localState.logs });
+    return jsonResponse({
+      version: CONFIG.VERSION,
+      now: Date.now(),
+      storageMode: stub ? "Durable Object (Global)" : "Local",
+      kvEnabled: Boolean(env.GATEWAY_KV),
+      cfAutoDeploy: Boolean(env.CF_API_TOKEN && env.CF_ACCOUNT_ID && env.CF_SCRIPT_NAME),
+      aliases: parseModelAliases(env.MODEL_ALIASES),
+      routing: localState.routing,
+      upstreams,
+      stats: localState.stats,
+      virtualKeys: localState.virtualKeys,
+      logs: localState.logs
+    });
   }
 
-if (rawPath === "/admin/api/routing" && request.method === "POST") {
+  // Full plaintext config for Admin Editor (1A + 2A + 3)
+  if (rawPath === "/admin/api/config" && request.method === "GET") {
+    const parsedCfg = parseUpstreamConfig(env.UPSTREAM_CONFIG);
+    const aliases = parseModelAliases(env.MODEL_ALIASES);
+    return jsonResponse({
+      ok: true,
+      cfAutoDeploy: Boolean(env.CF_API_TOKEN && env.CF_ACCOUNT_ID && env.CF_SCRIPT_NAME),
+      upstreams: parsedCfg.data || [],
+      aliases
+    });
+  }
+
+  // Save full UPSTREAM_CONFIG -> Sync & Auto-Deploy to Cloudflare
+  if (rawPath === "/admin/api/config/upstreams" && request.method === "POST") {
+    try {
+      const body = await request.json();
+      const upstreams = body?.upstreams;
+      const errMsg = validateUpstreamList(upstreams);
+      if (errMsg) return jsonResponse({ ok: false, error: errMsg }, 400);
+
+      const cfSync = await syncSecretToCloudflare(env, "UPSTREAM_CONFIG", upstreams);
+      if (!cfSync.synced) {
+        return jsonResponse({ ok: false, error: cfSync.error || cfSync.reason || "Không thể deploy UPSTREAM_CONFIG lên Cloudflare" }, 500);
+      }
+
+      modelsCache = { expiresAt: 0, payload: null };
+      if (env.GATEWAY_KV) await env.GATEWAY_KV.delete("models_cache_v3").catch(() => {});
+      if (stub) {
+        await stub.fetch("https://do.internal/reset-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keyId: "ALL" })
+        }).catch(() => {});
+      }
+      return jsonResponse({ ok: true, syncedToCloudflare: true, count: upstreams.length });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+
+  // Save full MODEL_ALIASES -> Sync & Auto-Deploy to Cloudflare
+  if (rawPath === "/admin/api/config/aliases" && request.method === "POST") {
+    try {
+      const body = await request.json();
+      const aliases = body?.aliases;
+      if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) {
+        return jsonResponse({ ok: false, error: "MODEL_ALIASES phải là JSON object { \"alias\": \"target\" }" }, 400);
+      }
+      const clean = {};
+      for (const [k, v] of Object.entries(aliases)) {
+        const ak = String(k || "").trim(), av = String(v || "").trim();
+        if (ak && av) clean[ak] = av;
+      }
+
+      const cfSync = await syncSecretToCloudflare(env, "MODEL_ALIASES", clean);
+      if (!cfSync.synced) {
+        return jsonResponse({ ok: false, error: cfSync.error || cfSync.reason || "Không thể deploy MODEL_ALIASES lên Cloudflare" }, 500);
+      }
+
+      modelsCache = { expiresAt: 0, payload: null };
+      if (env.GATEWAY_KV) await env.GATEWAY_KV.delete("models_cache_v3").catch(() => {});
+      return jsonResponse({ ok: true, syncedToCloudflare: true, count: Object.keys(clean).length });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+
+  if (rawPath === "/admin/api/routing" && request.method === "POST") {
     try {
       const body = await request.json();
       const next = normalizeRoutingConfig(body);
@@ -1610,10 +1752,7 @@ if (rawPath === "/admin/api/routing" && request.method === "POST") {
         let data = null;
         try { data = JSON.parse(rawText); } catch {}
         if (!r.ok || !data) {
-          return jsonResponse({
-            ok: false,
-            error: data?.error || `DO /set-routing trả HTTP ${r.status}: ${rawText.slice(0, 180)}`
-          }, 500);
+          return jsonResponse({ ok: false, error: data?.error || `DO /set-routing trả HTTP ${r.status}: ${rawText.slice(0, 180)}` }, 500);
         }
         localState.routing = normalizeRoutingConfig(data.routing || next);
         await syncLocalStateFromDO(env, true);
@@ -1636,11 +1775,83 @@ if (rawPath === "/admin/api/routing" && request.method === "POST") {
     await syncLocalStateFromDO(env, true);
     return jsonResponse({ ok: true });
   }
+
   if (rawPath === "/admin/api/update-cookie" && request.method === "POST") {
-    if (!stub) return jsonResponse({ ok: false, error: "Cần Durable Object GATEWAY_STATE" }, 400);
-    const r = await stub.fetch("https://do.internal/update-cookie", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(await request.json()) });
-    const data = await r.json(); await syncLocalStateFromDO(env, true); return jsonResponse(data, r.status);
+    const body = await request.json();
+    const keyId = String(body.keyId || "").trim();
+    const cookie = sanitizeCookieString(body.cookie || "");
+    if (!keyId || !cookie || !cookie.includes("__Secure-1PSID")) {
+      return jsonResponse({ ok: false, error: "Cookie phải chứa __Secure-1PSID" }, 400);
+    }
+
+    if (stub) {
+      const r = await stub.fetch("https://do.internal/update-cookie", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyId, cookie })
+      });
+      if (!r.ok) return jsonResponse(await r.json(), r.status);
+    }
+
+    let cfSync = { synced: false, skipped: true, reason: "" };
+    const cfg = parseUpstreamConfig(env.UPSTREAM_CONFIG);
+    if (!cfg.error && cfg.data) {
+      const replaced = replaceKeyInUpstreamConfig(cfg.data, keyId, cookie);
+      if (replaced.found) {
+        cfSync = await syncSecretToCloudflare(env, "UPSTREAM_CONFIG", cfg.data);
+        if (stub && replaced.newKeyId && replaced.newKeyId !== keyId) {
+          await stub.fetch("https://do.internal/update-cookie", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ keyId: replaced.newKeyId, cookie })
+          }).catch(() => {});
+        }
+      }
+    }
+
+    await syncLocalStateFromDO(env, true);
+    return jsonResponse({ ok: true, syncedToCloudflare: Boolean(cfSync.synced), cfNote: cfSync.error || cfSync.reason || "" });
   }
+
+  if (rawPath === "/admin/api/edit-key" && request.method === "POST") {
+    const body = await request.json();
+    const keyId = String(body.keyId || "").trim();
+    const newKey = String(body.newKey || "").trim();
+    if (!keyId || !newKey) return jsonResponse({ ok: false, error: "Thiếu keyId hoặc giá trị key mới" }, 400);
+
+    const cfg = parseUpstreamConfig(env.UPSTREAM_CONFIG);
+    if (cfg.error) return jsonResponse({ ok: false, error: cfg.error }, 500);
+
+    const replaced = replaceKeyInUpstreamConfig(cfg.data, keyId, newKey);
+    if (!replaced.found) return jsonResponse({ ok: false, error: "Không tìm thấy key tương ứng trong UPSTREAM_CONFIG" }, 404);
+
+    if (resolveApiType(replaced.upstream) === "gemini-web") {
+      if (!newKey.includes("__Secure-1PSID")) return jsonResponse({ ok: false, error: "Cookie Gemini phải chứa __Secure-1PSID" }, 400);
+      if (stub) {
+        await stub.fetch("https://do.internal/update-cookie", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keyId, cookie: sanitizeCookieString(newKey) })
+        }).catch(() => {});
+      }
+    }
+
+    const cfSync = await syncSecretToCloudflare(env, "UPSTREAM_CONFIG", cfg.data);
+    if (!cfSync.synced) {
+      return jsonResponse({ ok: false, error: cfSync.error || cfSync.reason || "Không thể đồng bộ lên Cloudflare" }, 500);
+    }
+
+    if (stub) {
+      await stub.fetch("https://do.internal/reset-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyId })
+      }).catch(() => {});
+    }
+    await syncLocalStateFromDO(env, true);
+    return jsonResponse({ ok: true, syncedToCloudflare: true });
+  }
+
   if (rawPath === "/admin/api/virtual-keys" && request.method === "POST") {
     if (!stub) return jsonResponse({ ok: false, error: "Cần Durable Object GATEWAY_STATE" }, 400);
     const r = await stub.fetch("https://do.internal/virtual-keys", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(await request.json()) });
@@ -1693,30 +1904,228 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
 }
 
 function renderAdminHTML() {
-  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.5.0</title><style>
-:root{--bg:#0b0f17;--card:#121826;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#3b82f6;--red:#ef4444}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--border);flex-wrap:wrap;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}.badge{font-size:11px;padding:3px 8px;border-radius:999px;font-weight:600;background:#1e293b;color:#93c5fd}.badge.ok{background:#064e3b;color:#6ee7b7}.badge.warn{background:#78350f;color:#fcd34d}.badge.err{background:#7f1d1d;color:#fca5a5}main{max-width:1360px;margin:0 auto;padding:20px;display:grid;gap:16px}.tabs{display:flex;gap:8px;border-bottom:1px solid var(--border);padding-bottom:10px}.tab-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600}.tab-btn.active{background:#1e293b;border-color:#334155;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.up-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}.up-card{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:12px}.stat-label{color:var(--muted);font-size:12px;margin-bottom:6px}.stat-val{font-size:24px;font-weight:700}.stat-sub{color:var(--muted);font-size:12px;margin-top:4px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px}.head h2{margin:0;font-size:15px}button{background:#1f2937;color:var(--text);border:1px solid #374151;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}button:hover{background:#374151}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:#7f1d1d;border-color:#991b1b;color:#fecaca}input,select{background:#0f172a;color:var(--text);border:1px solid #334155;padding:7px 10px;border-radius:6px;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;text-transform:uppercase}.mono{font-family:ui-monospace,monospace;font-size:12px}.wrap{overflow-x:auto}#loginBox{max-width:380px;margin:100px auto;text-align:center}.acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.stack{display:grid;gap:16px}.hidden{display:none!important}#toast{position:fixed;bottom:20px;right:20px;background:#065f46;color:#ecfdf5;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none}#toast.show{opacity:1}
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.6.0</title><style>
+:root{--bg:#0b0f17;--card:#121826;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#3b82f6;--red:#ef4444}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--border);flex-wrap:wrap;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}.badge{font-size:11px;padding:3px 8px;border-radius:999px;font-weight:600;background:#1e293b;color:#93c5fd}.badge.ok{background:#064e3b;color:#6ee7b7}.badge.warn{background:#78350f;color:#fcd34d}.badge.err{background:#7f1d1d;color:#fca5a5}main{max-width:1360px;margin:0 auto;padding:20px;display:grid;gap:16px}.tabs{display:flex;gap:8px;border-bottom:1px solid var(--border);padding-bottom:10px;flex-wrap:wrap}.tab-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600}.tab-btn.active{background:#1e293b;border-color:#334155;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.up-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}.up-card{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:12px}.stat-label{color:var(--muted);font-size:12px;margin-bottom:6px}.stat-val{font-size:24px;font-weight:700}.stat-sub{color:var(--muted);font-size:12px;margin-top:4px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px}.head h2{margin:0;font-size:15px}button{background:#1f2937;color:var(--text);border:1px solid #374151;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}button:hover{background:#374151}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:#7f1d1d;border-color:#991b1b;color:#fecaca}input,select,textarea{background:#0f172a;color:var(--text);border:1px solid #334155;padding:7px 10px;border-radius:6px;font-size:13px;font-family:inherit}textarea{width:100%;resize:vertical;font-family:ui-monospace,monospace;font-size:12px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;text-transform:uppercase}.mono{font-family:ui-monospace,monospace;font-size:12px}.wrap{overflow-x:auto}#loginBox{max-width:380px;margin:100px auto;text-align:center}.acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.stack{display:grid;gap:16px}.hidden{display:none!important}#toast{position:fixed;bottom:20px;right:20px;background:#065f46;color:#ecfdf5;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none;z-index:999}#toast.show{opacity:1}.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px;z-index:500}.modal{background:var(--card);border:1px solid #334155;border-radius:12px;width:100%;max-width:820px;max-height:92vh;overflow-y:auto;padding:20px}.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:12px}.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}.field input,.field select{width:100%}.chk{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
 </style></head><body>
-<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.5.0 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
-<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.5.0</span> <span id="storageBadge" class="badge">...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
-<main><div class="tabs"><button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">📊 Tổng quan & Keys</button><button id="tabBtn-models" class="tab-btn" onclick="switchTab('models')">🤖 Models API <span id="modelsCountBadge" class="badge">-</span></button></div>
+<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.6.0 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
+<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.6.0</span> <span id="storageBadge" class="badge">...</span> <span id="cfDeployBadge" class="badge">CF Sync: ...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
+<main><div class="tabs"><button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">📊 Tổng quan & Keys</button><button id="tabBtn-config" class="tab-btn" onclick="switchTab('config')">⚙️ Cấu hình (Upstreams & Aliases)</button><button id="tabBtn-models" class="tab-btn" onclick="switchTab('models')">🤖 Models API <span id="modelsCountBadge" class="badge">-</span></button></div>
+
 <div id="tab-overview" class="stack">
 <div class="grid"><div class="card"><div class="stat-label">Tổng Requests</div><div class="stat-val" id="stReq">0</div><div class="stat-sub" id="stRate">Success: 100%</div></div><div class="card"><div class="stat-label">Failovers đã cứu</div><div class="stat-val" id="stFailover">0</div><div class="stat-sub" id="stErr">Errors: 0</div></div><div class="card"><div class="stat-label">Tokens</div><div class="stat-val" id="stTok">0</div><div class="stat-sub" id="stCache">In/Out/Cache</div></div><div class="card"><div class="stat-label">Keys / Cookies</div><div class="stat-val" id="stKeys">0/0</div><div class="stat-sub" id="stKv">KV: Off</div></div></div>
 <div class="card"><div class="head"><div><h2>🎛️ Chế độ điều phối Upstream & Model</h2><div id="routingDesc" style="color:var(--muted);font-size:12px;margin-top:3px">Đang tải...</div></div><span id="routingBadge" class="badge ok">AUTO</span></div><div id="routingModeBtns" class="acts" style="margin-bottom:12px"></div><div id="routingModelOverrides" class="up-grid" style="margin-bottom:0"></div></div>
-<div class="card"><div class="head"><h2>🔑 Sức khỏe Key, Anti-Ban RPD & Hot-Swap Cookie</h2></div><div class="wrap"><table><thead><tr><th>Upstream</th><th>Key / Cookie</th><th>Trạng thái</th><th>Hôm nay</th><th>TTFB</th><th>OK/Lỗi</th><th>Lỗi gần nhất</th><th>Thao tác</th></tr></thead><tbody id="keysTbody"></tbody></table></div></div>
+<div class="card"><div class="head"><h2>🔑 Sức khỏe Key, Anti-Ban RPD & Auto-Deploy Key/Cookie</h2></div><div class="wrap"><table><thead><tr><th>Upstream</th><th>Key / Cookie</th><th>Trạng thái</th><th>Hôm nay</th><th>TTFB</th><th>OK/Lỗi</th><th>Lỗi gần nhất</th><th>Thao tác</th></tr></thead><tbody id="keysTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>🎟️ Virtual Keys</h2><div class="acts"><input id="vkName" placeholder="Tên (vd: daitailoc-web)"><input id="vkRpm" type="number" min="0" value="30" style="width:80px"><button class="primary" onclick="createVK()">+ Tạo Key</button></div></div><div class="wrap"><table><thead><tr><th>Tên</th><th>Token</th><th>RPM</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody id="vkTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>📜 Request Logs (100 gần nhất)</h2></div><div class="wrap"><table><thead><tr><th>Giờ</th><th>Client</th><th>Model</th><th>Upstream</th><th>Key</th><th>Status</th><th>TTFB</th><th>Tokens</th><th>Mode / Lỗi</th></tr></thead><tbody id="logsTbody"></tbody></table></div></div>
 </div>
+
+<div id="tab-config" class="stack hidden">
+<div class="card">
+  <div class="head">
+    <div><h2>🧩 Quản lý UPSTREAM_CONFIG (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Thêm, sửa, xóa upstream/key/relay — mỗi lần lưu sẽ tự ghi đè Secret UPSTREAM_CONFIG và deploy ngay.</div></div>
+    <div class="acts"><button onclick="loadFullConfig()">↻ Tải lại</button><button onclick="openRawJsonModal()">📝 Edit Raw JSON</button><button class="primary" onclick="openUpstreamModal(-1)">+ Thêm Upstream</button></div>
+  </div>
+  <div class="wrap"><table><thead><tr><th>Tên</th><th>Loại</th><th>Priority</th><th>Base URL / Relay</th><th>Models</th><th>Keys</th><th>Fallbacks</th><th>Thao tác</th></tr></thead><tbody id="cfgUpstreamsTbody"></tbody></table></div>
+</div>
+<div class="card">
+  <div class="head">
+    <div><h2>🏷️ Quản lý MODEL_ALIASES (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Map tên model ngắn sang model thật (vd: <span class="mono">default -> gemini-web-default (gemini-web)</span>).</div></div>
+    <div class="acts"><input id="aliasKeyInput" placeholder="Tên alias (vd: fast)"><input id="aliasValInput" placeholder="Model đích (vd: gpt-6.1-sol)" style="min-width:240px"><button class="primary" onclick="saveAliasItem()">+ Lưu Alias</button></div>
+  </div>
+  <div class="wrap"><table><thead><tr><th>Alias</th><th>Model đích</th><th>Thao tác</th></tr></thead><tbody id="cfgAliasesTbody"></tbody></table></div>
+</div>
+</div>
+
 <div id="tab-models" class="stack hidden"><div class="card"><div class="head"><div><h2>🤖 Models API</h2><div id="modelsMeta" style="color:var(--muted);font-size:12px"></div></div><div class="acts"><select id="modelUpstreamFilter" onchange="renderModelsTable()"><option value="ALL">Tất cả</option></select><input id="modelSearchInput" placeholder="Tìm model..." oninput="renderModelsTable()"><button id="btnFetchModels" class="primary" onclick="loadAdminModels(true)">⚡ Fetch Live</button></div></div><div id="upstreamModelsCards" class="up-grid"></div><div class="wrap"><table><thead><tr><th>#</th><th>Raw ID</th><th>Display ID</th><th>Upstream</th><th>Nguồn</th><th>Copy</th></tr></thead><tbody id="modelsTbody"></tbody></table></div></div></div>
-</main></div><div id="toast">Đã copy!</div><script>
+</main></div>
+
+<div id="upstreamModal" class="modal-bg hidden"><div class="modal">
+  <div class="head"><h2 id="upModalTitle">Thêm Upstream</h2><button onclick="closeUpstreamModal()">✕ Đóng</button></div>
+  <div class="form-grid">
+    <div class="field"><label>Name *</label><input id="f_name" placeholder="vd: gemini-web"></div>
+    <div class="field"><label>API Type</label><select id="f_apiType"><option value="chat">chat (OpenAI Chat)</option><option value="responses">responses (OpenAI Responses)</option><option value="anthropic">anthropic (Claude Native)</option><option value="gemini-web">gemini-web (Cookie)</option></select></div>
+    <div class="field"><label>Priority (nhỏ chạy trước)</label><input id="f_priority" type="number" value="1"></div>
+    <div class="field"><label>Base URL *</label><input id="f_baseUrl" placeholder="https://api.example.com/v1"></div>
+    <div class="field"><label>Relay URL (tùy chọn)</label><input id="f_relayUrl" placeholder="https://relay-gweb.daitailoc.com"></div>
+    <div class="field"><label>Relay Secret (tùy chọn)</label><input id="f_relaySecret" placeholder="dtl-relay-2026-secret"></div>
+  </div>
+  <div class="acts" style="margin-bottom:12px">
+    <label class="chk"><input id="f_disableTool" type="checkbox"> disableToolEmulation</label>
+    <label class="chk"><input id="f_stripSampling" type="checkbox"> stripSamplingParams</label>
+  </div>
+  <div class="form-grid">
+    <div class="field"><label>Models (mỗi dòng 1 model)</label><textarea id="f_models" rows="4" placeholder="gemini-web-default&#10;gemini-4-neon-thinking-high"></textarea></div>
+    <div class="field"><label>Fallback Upstreams (cách nhau dấu phẩy)</label><input id="f_fallbacks" placeholder="xingchiapi"></div>
+  </div>
+  <div class="field" style="margin-bottom:12px"><label>Keys / Cookies (mỗi dòng 1 key hoặc 1 chuỗi cookie nguyên văn)</label><textarea id="f_keys" rows="4" placeholder="sk-... hoặc SID=...; __Secure-1PSID=..."></textarea></div>
+  <div class="form-grid">
+    <div class="field"><label>modelMap (JSON object)</label><textarea id="f_modelMap" rows="3" placeholder='{"from":"to"}'></textarea></div>
+    <div class="field"><label>modelHeaders (JSON object)</label><textarea id="f_modelHeaders" rows="3" placeholder='{"model":"header"}'></textarea></div>
+    <div class="field"><label>antiBan (JSON object)</label><textarea id="f_antiBan" rows="3" placeholder='{"minIntervalMs":3500}'></textarea></div>
+    <div class="field"><label>headers tùy chỉnh (JSON object)</label><textarea id="f_headers" rows="3" placeholder='{"X-Custom":"1"}'></textarea></div>
+  </div>
+  <div class="acts" style="justify-content:flex-end;margin-top:12px"><button onclick="closeUpstreamModal()">Hủy</button><button id="btnSaveUp" class="primary" onclick="submitUpstreamForm()">💾 Lưu & Auto-Deploy lên Cloudflare</button></div>
+</div></div>
+
+<div id="rawJsonModal" class="modal-bg hidden"><div class="modal">
+  <div class="head"><h2>📝 Edit Raw JSON — UPSTREAM_CONFIG</h2><button onclick="closeRawJsonModal()">✕ Đóng</button></div>
+  <textarea id="rawJsonArea" rows="20"></textarea>
+  <div class="acts" style="justify-content:flex-end;margin-top:12px"><button onclick="closeRawJsonModal()">Hủy</button><button id="btnSaveRaw" class="primary" onclick="submitRawJson()">💾 Validate & Deploy lên Cloudflare</button></div>
+</div></div>
+
+<div id="toast">Đã copy!</div><script>
 let ADMIN_KEY=sessionStorage.getItem("gw_admin_key")||"",pollTimer=null,cachedModelsData=null,currentRouting={mode:"auto",onlyUpstream:"",modelOverrides:{}},lastRoutingKey="";
+let cfgUpstreams=[],cfgAliases={},editingUpstreamIdx=-1;
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),fmt=n=>Number(n||0).toLocaleString("en-US");
-function toast(m){const e=document.getElementById("toast");e.textContent=m;e.classList.add("show");clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove("show"),2000);}
+function toast(m){const e=document.getElementById("toast");e.textContent=m;e.classList.add("show");clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove("show"),3200);}
 function copyAttr(b){navigator.clipboard.writeText(b.dataset.copy||"").then(()=>toast("Đã copy: "+b.dataset.copy));}
-function switchTab(n){document.getElementById("tab-overview").classList.toggle("hidden",n!=="overview");document.getElementById("tab-models").classList.toggle("hidden",n!=="models");document.getElementById("tabBtn-overview").classList.toggle("active",n==="overview");document.getElementById("tabBtn-models").classList.toggle("active",n==="models");if(n==="models"&&!cachedModelsData)loadAdminModels(false);}
+function switchTab(n){
+  ["overview","config","models"].forEach(t=>{
+    document.getElementById("tab-"+t).classList.toggle("hidden",t!==n);
+    document.getElementById("tabBtn-"+t).classList.toggle("active",t===n);
+  });
+  if(n==="models"&&!cachedModelsData)loadAdminModels(false);
+  if(n==="config")loadFullConfig();
+}
 const api=(p,o={})=>fetch(p,Object.assign({},o,{headers:Object.assign({"Authorization":"Bearer "+ADMIN_KEY,"Content-Type":"application/json"},o.headers||{})}));
 async function doLogin(){ADMIN_KEY=document.getElementById("adminKeyInput").value.trim();if(await loadState()){sessionStorage.setItem("gw_admin_key",ADMIN_KEY);document.getElementById("loginBox").classList.add("hidden");document.getElementById("app").classList.remove("hidden");if(!pollTimer)pollTimer=setInterval(loadState,5000);}else document.getElementById("loginErr").textContent="Sai Admin Key.";}
 function logout(){sessionStorage.removeItem("gw_admin_key");location.reload();}
 async function loadState(){try{const r=await api("/admin/api/state");if(!r.ok)return false;renderState(await r.json());return true;}catch{return false;}}
+
+async function loadFullConfig(){
+  const r=await api("/admin/api/config");
+  if(!r.ok)return alert("Không tải được cấu hình");
+  const d=await r.json();
+  cfgUpstreams=Array.isArray(d.upstreams)?d.upstreams:[];
+  cfgAliases=d.aliases&&typeof d.aliases==="object"?d.aliases:{};
+  renderConfigTab();
+}
+function renderConfigTab(){
+  document.getElementById("cfgUpstreamsTbody").innerHTML=cfgUpstreams.map((u,i)=>'<tr><td><b>'+esc(u.name)+'</b></td><td><span class="badge">'+esc(u.apiType||'chat')+'</span></td><td class="mono">'+(u.priority??100)+'</td><td class="mono" style="max-width:260px;word-break:break-all">'+esc(u.baseUrl)+(u.relayUrl?'<div style="color:#6ee7b7;font-size:11px">Relay: '+esc(u.relayUrl)+'</div>':'')+'</td><td class="mono">'+(Array.isArray(u.models)?u.models.length:0)+'</td><td class="mono">'+(Array.isArray(u.keys)?u.keys.length:0)+'</td><td class="mono">'+esc((u.fallbackUpstreams||[]).join(", ")||"-")+'</td><td class="acts"><button onclick="openUpstreamModal('+i+')">✏️ Sửa</button><button class="danger" onclick="deleteUpstream('+i+')">🗑️ Xóa</button></td></tr>').join("")||'<tr><td colspan="8">Chưa có upstream</td></tr>';
+  const aliasRows=Object.entries(cfgAliases).map(([k,v])=>'<tr><td class="mono"><b>'+esc(k)+'</b></td><td class="mono">'+esc(v)+'</td><td class="acts"><button data-k="'+esc(k)+'" data-v="'+esc(v)+'" onclick="fillAliasForm(this)">✏️ Sửa</button><button class="danger" data-k="'+esc(k)+'" onclick="deleteAlias(this.dataset.k)">🗑️ Xóa</button></td></tr>');
+  document.getElementById("cfgAliasesTbody").innerHTML=aliasRows.join("")||'<tr><td colspan="3">Chưa có alias nào</td></tr>';
+}
+function openUpstreamModal(idx){
+  editingUpstreamIdx=idx;
+  const u=idx>=0?cfgUpstreams[idx]:{};
+  document.getElementById("upModalTitle").textContent=idx>=0?("Sửa Upstream: "+u.name):"Thêm Upstream mới";
+  document.getElementById("f_name").value=u.name||"";
+  document.getElementById("f_apiType").value=u.apiType||"chat";
+  document.getElementById("f_priority").value=u.priority??(cfgUpstreams.length+1);
+  document.getElementById("f_baseUrl").value=u.baseUrl||"";
+  document.getElementById("f_relayUrl").value=u.relayUrl||"";
+  document.getElementById("f_relaySecret").value=u.relaySecret||"";
+  document.getElementById("f_disableTool").checked=Boolean(u.disableToolEmulation);
+  document.getElementById("f_stripSampling").checked=Boolean(u.stripSamplingParams);
+  document.getElementById("f_models").value=Array.isArray(u.models)?u.models.join("\\n"):"";
+  document.getElementById("f_fallbacks").value=Array.isArray(u.fallbackUpstreams)?u.fallbackUpstreams.join(", "):"";
+  document.getElementById("f_keys").value=Array.isArray(u.keys)?u.keys.join("\\n"):"";
+  document.getElementById("f_modelMap").value=u.modelMap?JSON.stringify(u.modelMap,null,2):"";
+  document.getElementById("f_modelHeaders").value=u.modelHeaders?JSON.stringify(u.modelHeaders,null,2):"";
+  document.getElementById("f_antiBan").value=u.antiBan?JSON.stringify(u.antiBan,null,2):"";
+  document.getElementById("f_headers").value=u.headers?JSON.stringify(u.headers,null,2):"";
+  document.getElementById("upstreamModal").classList.remove("hidden");
+}
+function closeUpstreamModal(){document.getElementById("upstreamModal").classList.add("hidden");}
+function parseOptJson(id,label){
+  const raw=document.getElementById(id).value.trim();
+  if(!raw)return undefined;
+  try{const o=JSON.parse(raw);if(!o||typeof o!=="object"||Array.isArray(o))throw new Error();return o;}
+  catch{throw new Error("Trường "+label+" phải là JSON object hợp lệ!");}
+}
+async function submitUpstreamForm(){
+  try{
+    const name=document.getElementById("f_name").value.trim();
+    const baseUrl=document.getElementById("f_baseUrl").value.trim();
+    if(!name||!baseUrl)return alert("Cần nhập đủ Name và Base URL!");
+    const obj={
+      name,
+      baseUrl,
+      apiType:document.getElementById("f_apiType").value,
+      priority:Number(document.getElementById("f_priority").value||100),
+      models:document.getElementById("f_models").value.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean),
+      keys:document.getElementById("f_keys").value.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean)
+    };
+    const relayUrl=document.getElementById("f_relayUrl").value.trim();
+    const relaySecret=document.getElementById("f_relaySecret").value.trim();
+    if(relayUrl)obj.relayUrl=relayUrl;
+    if(relaySecret)obj.relaySecret=relaySecret;
+    if(document.getElementById("f_disableTool").checked)obj.disableToolEmulation=true;
+    if(document.getElementById("f_stripSampling").checked)obj.stripSamplingParams=true;
+    const fbs=document.getElementById("f_fallbacks").value.split(",").map(s=>s.trim()).filter(Boolean);
+    if(fbs.length)obj.fallbackUpstreams=fbs;
+    const mm=parseOptJson("f_modelMap","modelMap");if(mm)obj.modelMap=mm;
+    const mh=parseOptJson("f_modelHeaders","modelHeaders");if(mh)obj.modelHeaders=mh;
+    const ab=parseOptJson("f_antiBan","antiBan");if(ab)obj.antiBan=ab;
+    const hd=parseOptJson("f_headers","headers");if(hd)obj.headers=hd;
+
+    const next=cfgUpstreams.slice();
+    if(editingUpstreamIdx>=0)next[editingUpstreamIdx]=obj;else next.push(obj);
+    await pushUpstreamsToCF(next,"btnSaveUp");
+    closeUpstreamModal();
+  }catch(e){alert(e.message||String(e));}
+}
+async function deleteUpstream(idx){
+  const u=cfgUpstreams[idx];
+  if(!u||!confirm("Xóa upstream '"+u.name+"' và auto-deploy lên Cloudflare?"))return;
+  const next=cfgUpstreams.filter((_,i)=>i!==idx);
+  if(!next.length)return alert("Phải giữ lại ít nhất 1 upstream!");
+  await pushUpstreamsToCF(next);
+}
+function openRawJsonModal(){
+  document.getElementById("rawJsonArea").value=JSON.stringify(cfgUpstreams,null,2);
+  document.getElementById("rawJsonModal").classList.remove("hidden");
+}
+function closeRawJsonModal(){document.getElementById("rawJsonModal").classList.add("hidden");}
+async function submitRawJson(){
+  let parsed;
+  try{parsed=JSON.parse(document.getElementById("rawJsonArea").value);}catch(e){return alert("JSON lỗi cú pháp: "+e.message);}
+  await pushUpstreamsToCF(parsed,"btnSaveRaw");
+  closeRawJsonModal();
+}
+async function pushUpstreamsToCF(list,btnId){
+  const btn=btnId?document.getElementById(btnId):null;
+  if(btn)btn.disabled=true;
+  try{
+    const r=await api("/admin/api/config/upstreams",{method:"POST",body:JSON.stringify({upstreams:list})});
+    const d=await r.json();
+    if(!r.ok||!d.ok)return alert(d.error||"Lỗi deploy UPSTREAM_CONFIG");
+    cfgUpstreams=list;
+    renderConfigTab();
+    toast("Đã lưu UPSTREAM_CONFIG & auto-deploy lên Cloudflare!");
+    setTimeout(loadState,1500);
+  }finally{if(btn)btn.disabled=false;}
+}
+function fillAliasForm(b){
+  document.getElementById("aliasKeyInput").value=b.dataset.k||"";
+  document.getElementById("aliasValInput").value=b.dataset.v||"";
+}
+async function saveAliasItem(){
+  const k=document.getElementById("aliasKeyInput").value.trim();
+  const v=document.getElementById("aliasValInput").value.trim();
+  if(!k||!v)return alert("Nhập đủ tên alias và model đích!");
+  const next=Object.assign({},cfgAliases);
+  next[k]=v;
+  await pushAliasesToCF(next);
+  document.getElementById("aliasKeyInput").value="";
+  document.getElementById("aliasValInput").value="";
+}
+async function deleteAlias(k){
+  if(!confirm("Xóa alias '"+k+"' và auto-deploy?"))return;
+  const next=Object.assign({},cfgAliases);
+  delete next[k];
+  await pushAliasesToCF(next);
+}
+async function pushAliasesToCF(obj){
+  const r=await api("/admin/api/config/aliases",{method:"POST",body:JSON.stringify({aliases:obj})});
+  const d=await r.json();
+  if(!r.ok||!d.ok)return alert(d.error||"Lỗi deploy MODEL_ALIASES");
+  cfgAliases=obj;
+  renderConfigTab();
+  toast("Đã lưu MODEL_ALIASES & auto-deploy lên Cloudflare!");
+  setTimeout(loadState,1500);
+}
+
 async function loadAdminModels(rf){const b=document.getElementById("btnFetchModels");b.disabled=true;try{const r=await api("/admin/api/models"+(rf?"?refresh=1":""));if(!r.ok)return;cachedModelsData=await r.json();document.getElementById("modelsCountBadge").textContent=cachedModelsData.totalModels||0;document.getElementById("modelsMeta").textContent="Tổng "+(cachedModelsData.totalModels||0)+" models";const s=document.getElementById("modelUpstreamFilter");s.innerHTML='<option value="ALL">Tất cả</option>'+(cachedModelsData.upstreams||[]).map(u=>'<option value="'+esc(u.name)+'">'+esc(u.name)+' ('+u.count+')</option>').join("");document.getElementById("upstreamModelsCards").innerHTML=(cachedModelsData.upstreams||[]).map(u=>'<div class="up-card"><b>'+esc(u.name)+'</b> <span class="badge '+(u.status==="live"?"ok":"warn")+'">'+u.status+'</span><div class="mono" style="color:var(--muted)">'+esc(u.baseUrl)+'</div><div style="font-size:12px;margin-top:6px">Models: <b>'+u.count+'</b> | '+u.latencyMs+'ms</div></div>').join("");renderModelsTable();}finally{b.disabled=false;}}
 function renderModelsTable(){const up=document.getElementById("modelUpstreamFilter").value,q=document.getElementById("modelSearchInput").value.trim().toLowerCase();const list=(cachedModelsData?.models||[]).filter(m=>(up==="ALL"||m.upstream===up)&&(!q||m.rawId.toLowerCase().includes(q)||m.displayId.toLowerCase().includes(q)));document.getElementById("modelsTbody").innerHTML=list.map((m,i)=>'<tr><td class="mono">'+(i+1)+'</td><td class="mono"><b>'+esc(m.rawId)+'</b></td><td class="mono">'+esc(m.displayId)+'</td><td>'+esc(m.upstream)+'</td><td><span class="badge ok">'+m.source+'</span></td><td><button data-copy="'+esc(m.displayId)+'" onclick="copyAttr(this)">Copy</button></td></tr>').join("")||'<tr><td colspan="6">Trống</td></tr>';}
 function renderRoutingUI(d){
@@ -1741,14 +2150,59 @@ function renderRoutingUI(d){
 async function saveRouting(next){const r=await api("/admin/api/routing",{method:"POST",body:JSON.stringify(next)});const txt=await r.text();let d=null;try{d=JSON.parse(txt);}catch{}if(r.ok&&d&&d.ok){lastRoutingKey="";toast("Đã cập nhật chế độ chạy!");loadState();}else alert((d&&d.error)||("HTTP "+r.status+": "+txt.slice(0,180)));}
 function setRoutingBtn(b){saveRouting({mode:b.dataset.mode||"auto",onlyUpstream:b.dataset.up||"",modelOverrides:currentRouting.modelOverrides||{}});}
 function setModelOverrideEl(el){const ov=Object.assign({},currentRouting.modelOverrides||{});if(el.value)ov[el.dataset.up]=el.value;else delete ov[el.dataset.up];saveRouting({mode:currentRouting.mode||"auto",onlyUpstream:currentRouting.onlyUpstream||"",modelOverrides:ov});}
-function renderState(d){document.getElementById("verBadge").textContent="v"+d.version;document.getElementById("storageBadge").textContent=d.storageMode;const st=d.stats||{};document.getElementById("stReq").textContent=fmt(st.requests);document.getElementById("stRate").textContent="Success: "+(st.requests?((st.success/st.requests)*100).toFixed(1):"100.0")+"%";document.getElementById("stFailover").textContent=fmt(st.failovers);document.getElementById("stErr").textContent="Errors: "+fmt(st.errors);document.getElementById("stTok").textContent=fmt((st.inputTokens||0)+(st.outputTokens||0));document.getElementById("stCache").textContent="In "+fmt(st.inputTokens)+" | Out "+fmt(st.outputTokens)+" | Cache "+fmt(st.cachedTokens);document.getElementById("stKv").textContent="KV: "+(d.kvEnabled?"ON":"OFF");
-renderRoutingUI(d);
-let tot=0,ok=0,kr=[];for(const u of d.upstreams||[])for(const k of u.keys||[]){tot++;const rem=Math.max(0,Math.ceil((k.cooldownUntil-d.now)/1000));let b='<span class="badge ok">HEALTHY</span>';if(rem>0)b=rem>300?'<span class="badge err">COOLDOWN '+Math.ceil(rem/60)+'m</span>':'<span class="badge warn">COOLDOWN '+rem+'s</span>';else ok++;kr.push('<tr><td><b>'+esc(u.name)+'</b> <span class="badge">'+esc(u.apiType)+'</span></td><td class="mono">'+esc(k.keyMask)+(k.cookieSource==="admin-hotswap"?' <span class="badge ok">HOT</span>':'')+'</td><td>'+b+'</td><td class="mono">'+(k.apiType==="gemini-web"?(k.dailyUsed+'/'+k.dailyLimit):'-')+'</td><td class="mono">'+(k.ewmaTtfbMs?k.ewmaTtfbMs+'ms':'-')+'</td><td class="mono">'+k.okCount+'/'+k.errCount+'</td><td style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis">'+esc(k.lastError||'-')+'</td><td class="acts"><button data-id="'+esc(k.keyId)+'" onclick="resetKey(this.dataset.id)">Unblock</button>'+(k.apiType==="gemini-web"?'<button data-id="'+esc(k.keyId)+'" onclick="hotSwap(this.dataset.id)">🔄 Cookie</button>':'')+'</td></tr>');}
-document.getElementById("stKeys").textContent=ok+"/"+tot+" sống";document.getElementById("keysTbody").innerHTML=kr.join("")||'<tr><td colspan="8">Trống</td></tr>';
-document.getElementById("vkTbody").innerHTML=Object.entries(d.virtualKeys||{}).map(([t,v])=>'<tr><td><b>'+esc(v.name)+'</b></td><td class="mono">'+esc(t)+' <button data-copy="'+esc(t)+'" onclick="copyAttr(this)">Copy</button></td><td class="mono">'+(v.rpm||'∞')+'</td><td><span class="badge '+(v.enabled?'ok':'err')+'">'+(v.enabled?'ON':'OFF')+'</span></td><td class="acts"><button data-act="toggle" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Bật/Tắt</button><button class="danger" data-act="delete" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Xóa</button></td></tr>').join("")||'<tr><td colspan="5">Chưa có</td></tr>';
-document.getElementById("logsTbody").innerHTML=(d.logs||[]).map(l=>'<tr><td class="mono">'+new Date(l.ts).toLocaleTimeString("vi-VN")+'</td><td>'+esc(l.client)+'</td><td class="mono">'+esc(l.model)+'</td><td>'+esc(l.upstream)+(l.failovers?' <span class="badge warn">+'+l.failovers+'</span>':'')+'</td><td class="mono">'+esc(l.keyMask)+'</td><td><span class="badge '+(l.status<300&&!l.error?'ok':'err')+'">'+l.status+'</span></td><td class="mono">'+(l.ttfbMs||0)+'ms</td><td class="mono">'+fmt(l.inputTokens)+'/'+fmt(l.outputTokens)+'/'+fmt(l.cachedTokens)+'</td><td style="color:var(--muted)">'+esc(l.error||l.mode)+'</td></tr>').join("")||'<tr><td colspan="9">Chưa có log</td></tr>';}
+function renderState(d){
+  document.getElementById("verBadge").textContent="v"+d.version;
+  document.getElementById("storageBadge").textContent=d.storageMode;
+  const cfB=document.getElementById("cfDeployBadge");
+  cfB.textContent=d.cfAutoDeploy?"CF Auto-Deploy: ON":"CF Auto-Deploy: OFF";
+  cfB.className="badge "+(d.cfAutoDeploy?"ok":"warn");
+  const st=d.stats||{};
+  document.getElementById("stReq").textContent=fmt(st.requests);
+  document.getElementById("stRate").textContent="Success: "+(st.requests?((st.success/st.requests)*100).toFixed(1):"100.0")+"%";
+  document.getElementById("stFailover").textContent=fmt(st.failovers);
+  document.getElementById("stErr").textContent="Errors: "+fmt(st.errors);
+  document.getElementById("stTok").textContent=fmt((st.inputTokens||0)+(st.outputTokens||0));
+  document.getElementById("stCache").textContent="In "+fmt(st.inputTokens)+" | Out "+fmt(st.outputTokens)+" | Cache "+fmt(st.cachedTokens);
+  document.getElementById("stKv").textContent="KV: "+(d.kvEnabled?"ON":"OFF");
+  renderRoutingUI(d);
+  let tot=0,ok=0,kr=[];
+  for(const u of d.upstreams||[])for(const k of u.keys||[]){
+    tot++;
+    const rem=Math.max(0,Math.ceil((k.cooldownUntil-d.now)/1000));
+    let b='<span class="badge ok">HEALTHY</span>';
+    if(rem>0)b=rem>300?'<span class="badge err">COOLDOWN '+Math.ceil(rem/60)+'m</span>':'<span class="badge warn">COOLDOWN '+rem+'s</span>';
+    else ok++;
+    const actionBtn=k.apiType==="gemini-web"
+      ?'<button data-id="'+esc(k.keyId)+'" onclick="hotSwap(this.dataset.id)">🔄 Cookie</button>'
+      :'<button data-id="'+esc(k.keyId)+'" onclick="editKey(this.dataset.id)">✏️ Sửa Key</button>';
+    kr.push('<tr><td><b>'+esc(u.name)+'</b> <span class="badge">'+esc(u.apiType)+'</span></td><td class="mono">'+esc(k.keyMask)+(k.cookieSource==="admin-hotswap"?' <span class="badge ok">HOT</span>':'')+'</td><td>'+b+'</td><td class="mono">'+(k.apiType==="gemini-web"?(k.dailyUsed+'/'+k.dailyLimit):'-')+'</td><td class="mono">'+(k.ewmaTtfbMs?k.ewmaTtfbMs+'ms':'-')+'</td><td class="mono">'+k.okCount+'/'+k.errCount+'</td><td style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis">'+esc(k.lastError||'-')+'</td><td class="acts"><button data-id="'+esc(k.keyId)+'" onclick="resetKey(this.dataset.id)">Unblock</button>'+actionBtn+'</td></tr>');
+  }
+  document.getElementById("stKeys").textContent=ok+"/"+tot+" sống";
+  document.getElementById("keysTbody").innerHTML=kr.join("")||'<tr><td colspan="8">Trống</td></tr>';
+  document.getElementById("vkTbody").innerHTML=Object.entries(d.virtualKeys||{}).map(([t,v])=>'<tr><td><b>'+esc(v.name)+'</b></td><td class="mono">'+esc(t)+' <button data-copy="'+esc(t)+'" onclick="copyAttr(this)">Copy</button></td><td class="mono">'+(v.rpm||'∞')+'</td><td><span class="badge '+(v.enabled?'ok':'err')+'">'+(v.enabled?'ON':'OFF')+'</span></td><td class="acts"><button data-act="toggle" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Bật/Tắt</button><button class="danger" data-act="delete" data-tok="'+esc(t)+'" onclick="vkAct(this.dataset.act,this.dataset.tok)">Xóa</button></td></tr>').join("")||'<tr><td colspan="5">Chưa có</td></tr>';
+  document.getElementById("logsTbody").innerHTML=(d.logs||[]).map(l=>'<tr><td class="mono">'+new Date(l.ts).toLocaleTimeString("vi-VN")+'</td><td>'+esc(l.client)+'</td><td class="mono">'+esc(l.model)+'</td><td>'+esc(l.upstream)+(l.failovers?' <span class="badge warn">+'+l.failovers+'</span>':'')+'</td><td class="mono">'+esc(l.keyMask)+'</td><td><span class="badge '+(l.status<300&&!l.error?'ok':'err')+'">'+l.status+'</span></td><td class="mono">'+(l.ttfbMs||0)+'ms</td><td class="mono">'+fmt(l.inputTokens)+'/'+fmt(l.outputTokens)+'/'+fmt(l.cachedTokens)+'</td><td style="color:var(--muted)">'+esc(l.error||l.mode)+'</td></tr>').join("")||'<tr><td colspan="9">Chưa có log</td></tr>';
+}
 async function resetKey(id){await api("/admin/api/reset-key",{method:"POST",body:JSON.stringify({keyId:id})});toast("Đã mở khóa!");loadState();}
-async function hotSwap(id){const c=prompt("Dán Cookie Gemini mới (__Secure-1PSID=...; __Secure-1PSIDTS=...; __Secure-1PSIDCC=...):");if(!c||!c.trim())return;const r=await api("/admin/api/update-cookie",{method:"POST",body:JSON.stringify({keyId:id,cookie:c.trim()})});const d=await r.json();if(d.ok){toast("Đã đổi Cookie!");loadState();}else alert(d.error||"Lỗi");}
+async function hotSwap(id){
+  const c=prompt("Dán Cookie Gemini mới (__Secure-1PSID=...; __Secure-1PSIDTS=...; __Secure-1PSIDCC=...):");
+  if(!c||!c.trim())return;
+  const r=await api("/admin/api/update-cookie",{method:"POST",body:JSON.stringify({keyId:id,cookie:c.trim()})});
+  const d=await r.json();
+  if(d.ok){
+    toast(d.syncedToCloudflare?"Đã đổi Cookie & auto-deploy lên Cloudflare!":"Đã hot-swap Cookie (chưa sync CF: "+(d.cfNote||"")+")");
+    loadState();
+  }else alert(d.error||"Lỗi");
+}
+async function editKey(id){
+  const k=prompt("Nhập API Key mới (sẽ tự lưu vào UPSTREAM_CONFIG & auto-deploy):");
+  if(!k||!k.trim())return;
+  const r=await api("/admin/api/edit-key",{method:"POST",body:JSON.stringify({keyId:id,newKey:k.trim()})});
+  const d=await r.json();
+  if(d.ok){
+    toast("Đã cập nhật Key & auto-deploy lên Cloudflare!");
+    setTimeout(loadState,1500);
+  }else alert(d.error||"Lỗi");
+}
 async function createVK(){await api("/admin/api/virtual-keys",{method:"POST",body:JSON.stringify({action:"create",name:document.getElementById("vkName").value.trim()||"client",rpm:Number(document.getElementById("vkRpm").value||0)})});document.getElementById("vkName").value="";loadState();}
 async function vkAct(a,t){await api("/admin/api/virtual-keys",{method:"POST",body:JSON.stringify({action:a,token:t})});loadState();}
 async function clearStats(){if(confirm("Xóa toàn bộ logs?")){await api("/admin/api/clear-stats",{method:"POST"});loadState();}}

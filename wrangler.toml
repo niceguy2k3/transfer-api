@@ -10,3 +10,7 @@ class_name = "GatewayState"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GatewayState"]
+
+[vars]
+CF_ACCOUNT_ID = "2cdd6fae4591c9606c9a7a5f2313fecf"
+CF_SCRIPT_NAME = "namnam-api"

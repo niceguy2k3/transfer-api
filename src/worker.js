@@ -721,7 +721,6 @@ function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, 
         responseMode = "anthropic_to_chat";
         outgoingPayloadObj = convertOpenAIToAnthropicPayload(clonedBody, apiType === "claude-oauth");
       }
-    }
     } else if (isNativeResponsesRoute) {
       targetSubPath = "responses";
       outgoingPayloadObj = normalizeNativeResponsesPayload(clonedBody, isResponsesOnly, shouldStripSampling, strictSanitize);

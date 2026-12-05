@@ -690,6 +690,29 @@ function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, 
       targetSubPath = "messages";
       if (isAnthropicRoute) {
         responseMode = "passthrough";
+        if (apiType === "claude-oauth") {
+          const claudeCodeSys = {
+            type: "text",
+            text: "You are Claude Code, Anthropic's official CLI for Claude."
+          };
+          let curSys = [];
+          if (Array.isArray(clonedBody.system)) {
+            curSys = clonedBody.system;
+          } else if (typeof clonedBody.system === "string" && clonedBody.system.trim()) {
+            curSys = [{ type: "text", text: clonedBody.system }];
+          }
+          const alreadyHasClaudeCode = curSys.some((b) =>
+            String(b?.text || "").includes("You are Claude Code")
+          );
+          clonedBody.system = alreadyHasClaudeCode ? curSys : [claudeCodeSys, ...curSys];
+
+          if (!clonedBody.metadata || typeof clonedBody.metadata !== "object") {
+            clonedBody.metadata = {};
+          }
+          if (!clonedBody.metadata.user_id) {
+            clonedBody.metadata.user_id = "user_0000000000000000000000000000000000000000000000000000000000000000_account__session_00000000-0000-0000-0000-000000000000";
+          }
+        }
         outgoingPayloadObj = clonedBody;
       } else if (isNativeResponsesRoute) {
         responseMode = "anthropic_to_responses";
@@ -698,6 +721,7 @@ function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, 
         responseMode = "anthropic_to_chat";
         outgoingPayloadObj = convertOpenAIToAnthropicPayload(clonedBody, apiType === "claude-oauth");
       }
+    }
     } else if (isNativeResponsesRoute) {
       targetSubPath = "responses";
       outgoingPayloadObj = normalizeNativeResponsesPayload(clonedBody, isResponsesOnly, shouldStripSampling, strictSanitize);

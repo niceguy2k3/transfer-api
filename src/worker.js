@@ -415,7 +415,13 @@ async function executeAcrossUpstreams(params) {
 
     lastResponseMode = routePlan.responseMode;
     const baseUrlClean = String(upstream.baseUrl || (isClaudeOAuth ? "https://api.anthropic.com/v1" : "")).replace(/\/+$/, "");
-    const targetUrl = `${baseUrlClean}/${routePlan.targetSubPath}${urlSearch}`;
+    let finalSearch = urlSearch;
+    if (isClaudeOAuth && routePlan.targetSubPath === "messages") {
+      const sp = new URLSearchParams(urlSearch);
+      sp.set("beta", "true");
+      finalSearch = `?${sp.toString()}`;
+    }
+    const targetUrl = `${baseUrlClean}/${routePlan.targetSubPath}${finalSearch}`;
     let bodyBuffer = routePlan.outgoingBodyText ? new TextEncoder().encode(routePlan.outgoingBodyText) : null;
     let didSanitizeRetry = false, transientCount = 0;
     const maxAttempts = isGeminiWeb ? orderedKeys.length : Math.max(orderedKeys.length, CONFIG.TRANSIENT_RETRIES + 1);

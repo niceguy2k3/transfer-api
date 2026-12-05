@@ -1,6 +1,6 @@
 // ============================================================================
-// Cloudflare Worker AI Gateway v3.6.0
-// (Dynamic Routing + Anti-Ban + Full Admin CRUD + Cloudflare Auto-Deploy)
+// Cloudflare Worker AI Gateway v3.7.0
+// (Dynamic Routing + Anti-Ban + Claude Max OAuth + Admin CRUD + CF Auto-Deploy)
 // ============================================================================
 
 const CORS_HEADERS = {
@@ -11,7 +11,7 @@ const CORS_HEADERS = {
 };
 
 const CONFIG = {
-  VERSION: "3.6.0",
+  VERSION: "3.7.0",
   MAX_RETRY_KEYS_PER_UPSTREAM: 6,
   TRANSIENT_RETRIES: 2,
   RETRY_BASE_DELAY_MS: 400,
@@ -32,7 +32,10 @@ const CONFIG = {
   FORCE_STREAM_ON_RESPONSES_ONLY: true,
   DEFAULT_INSTRUCTIONS: "You are a helpful assistant.",
   DEFAULT_CODEX_UA: "codex_cli_rs/0.104.0 (Windows 10; x86_64)",
-  DEFAULT_ORIGINATOR: "codex_cli_rs"
+  DEFAULT_ORIGINATOR: "codex_cli_rs",
+  CLAUDE_OAUTH_CLIENT_ID: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+  CLAUDE_OAUTH_TOKEN_URL: "https://console.anthropic.com/v1/oauth/token",
+  CLAUDE_OAUTH_BETA: "oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14"
 };
 
 const GEMINI_DEFAULT_ANTIBAN = {
@@ -53,7 +56,7 @@ const GEMINI_DEFAULT_ANTIBAN = {
 };
 
 const DEFAULT_ROUTING_CONFIG = {
-  mode: "auto", // "auto" | "round_robin" | "only"
+  mode: "auto",
   onlyUpstream: "",
   modelOverrides: {}
 };
@@ -70,6 +73,7 @@ const localState = {
   keyHealth: {},
   geminiDaily: { date: "", counts: {} },
   geminiCookies: {},
+  claudeTokens: {},
   routing: { ...DEFAULT_ROUTING_CONFIG, modelOverrides: {} },
   stats: { requests: 0, success: 0, errors: 0, failovers: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
   virtualKeys: {},
@@ -251,6 +255,22 @@ export default {
       onFinishUsage(extractChatUsage(chatObj));
       return jsonResponse(convertChatJsonToAnthropic(chatObj, effectiveModel), response.status, extraDebugHeaders);
     }
+    if (responseMode === "anthropic_to_chat") {
+      if (clientStreamRequested && isEventStream) {
+        return streamAnthropicToChatCompletions({ reader: peekedReader, abortController: upstreamAbortController, fallbackModel: effectiveModel, includeUsage, extraHeaders: extraDebugHeaders, onFinishUsage });
+      }
+      const anthObj = await response.json();
+      onFinishUsage(extractAnthropicUsage(anthObj));
+      return jsonResponse(convertAnthropicJsonToChatCompletion(anthObj, effectiveModel), response.status, extraDebugHeaders);
+    }
+    if (responseMode === "anthropic_to_responses") {
+      if (clientStreamRequested && isEventStream) {
+        return streamAnthropicToResponses({ reader: peekedReader, abortController: upstreamAbortController, fallbackModel: effectiveModel, extraHeaders: extraDebugHeaders, onFinishUsage });
+      }
+      const anthObj = await response.json();
+      onFinishUsage(extractAnthropicUsage(anthObj));
+      return jsonResponse(convertAnthropicJsonToResponses(anthObj, effectiveModel), response.status, extraDebugHeaders);
+    }
     if (isEventStream) {
       return passthroughSSEStream({ reader: peekedReader, abortController: upstreamAbortController, responseHeaders: response.headers, status: response.status, extraHeaders: extraDebugHeaders, onFinishUsage });
     }
@@ -263,6 +283,76 @@ export default {
     return passthroughResponse(response, false, extraDebugHeaders);
   }
 };
+
+// ============================================================================
+// CLAUDE MAX OAUTH TOKEN RESOLVER (AUTO-REFRESH VIA DURABLE OBJECT)
+// ============================================================================
+async function resolveClaudeOAuthAccessToken(env, ctx, keyId, rawStoredToken, forceRefresh = false) {
+  const token = String(rawStoredToken || "").trim();
+  if (!token.startsWith("sk-ant-ort01-")) {
+    return { ok: true, accessToken: token, isRefreshable: false };
+  }
+
+  const cached = localState.claudeTokens?.[keyId];
+  if (!forceRefresh && cached?.accessToken && cached.expiresAt && Date.now() < cached.expiresAt - 120000) {
+    return { ok: true, accessToken: cached.accessToken, isRefreshable: true };
+  }
+
+  const stub = getDOStub(env);
+  if (stub) {
+    try {
+      const r = await stub.fetch("https://do.internal/claude-oauth/get-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyId, refreshToken: token, forceRefresh })
+      });
+      const d = await r.json();
+      if (r.ok && d.ok && d.accessToken) {
+        localState.claudeTokens[keyId] = { accessToken: d.accessToken, expiresAt: d.expiresAt || (Date.now() + 3600000), updatedAt: Date.now() };
+        return { ok: true, accessToken: d.accessToken, isRefreshable: true };
+      }
+      return { ok: false, error: d.error || `Claude OAuth refresh failed (HTTP ${r.status})` };
+    } catch (e) {
+      return { ok: false, error: `DO claude-oauth error: ${e?.message || e}` };
+    }
+  }
+
+  const refreshed = await exchangeClaudeRefreshToken(token);
+  if (!refreshed.ok) return refreshed;
+  localState.claudeTokens[keyId] = { accessToken: refreshed.accessToken, expiresAt: refreshed.expiresAt, updatedAt: Date.now() };
+  return { ok: true, accessToken: refreshed.accessToken, isRefreshable: true };
+}
+
+async function exchangeClaudeRefreshToken(refreshToken) {
+  try {
+    const res = await fetch(CONFIG.CLAUDE_OAUTH_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "claude-cli/1.0.44 (external, cli)"
+      },
+      body: JSON.stringify({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: CONFIG.CLAUDE_OAUTH_CLIENT_ID
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token) {
+      const errMsg = data?.error_description || data?.error?.message || data?.error || `HTTP ${res.status}`;
+      return { ok: false, error: `OAuth refresh lỗi: ${errMsg}` };
+    }
+    const expiresInSec = Number(data.expires_in || 28800);
+    return {
+      ok: true,
+      accessToken: data.access_token,
+      newRefreshToken: data.refresh_token || "",
+      expiresAt: Date.now() + expiresInSec * 1000
+    };
+  } catch (err) {
+    return { ok: false, error: `Network OAuth refresh: ${err?.message || err}` };
+  }
+}
 
 // ============================================================================
 // CORE EXECUTION ENGINE
@@ -280,6 +370,7 @@ async function executeAcrossUpstreams(params) {
     const upstream = candidateUpstreams[uIdx];
     const apiType = resolveApiType(upstream);
     const isGeminiWeb = apiType === "gemini-web";
+    const isClaudeOAuth = apiType === "claude-oauth";
     const antiBan = isGeminiWeb ? resolveGeminiAntiBan(upstream) : null;
     const forceQueueGemini = isGeminiWeb && candidateUpstreams.length === 1;
     lastUpstream = upstream.name;
@@ -309,7 +400,7 @@ async function executeAcrossUpstreams(params) {
     });
 
     lastResponseMode = routePlan.responseMode;
-    const baseUrlClean = String(upstream.baseUrl || "").replace(/\/+$/, "");
+    const baseUrlClean = String(upstream.baseUrl || (isClaudeOAuth ? "https://api.anthropic.com/v1" : "")).replace(/\/+$/, "");
     const targetUrl = `${baseUrlClean}/${routePlan.targetSubPath}${urlSearch}`;
     let bodyBuffer = routePlan.outgoingBodyText ? new TextEncoder().encode(routePlan.outgoingBodyText) : null;
     let didSanitizeRetry = false, transientCount = 0;
@@ -320,7 +411,20 @@ async function executeAcrossUpstreams(params) {
       if (isGeminiWeb && keyEntry.isCoolingDown && uIdx + 1 < candidateUpstreams.length) break;
 
       lastKeyMask = keyEntry.keyMask;
-      const upstreamHeaders = buildCleanHeaders(incomingHeaders, keyEntry.apiKey, bodyBuffer !== null, upstream);
+      let effectiveApiKey = keyEntry.apiKey;
+      let oauthInfo = null;
+
+      if (isClaudeOAuth) {
+        oauthInfo = await resolveClaudeOAuthAccessToken(env, ctx, keyEntry.keyId, keyEntry.apiKey, false);
+        if (!oauthInfo.ok) {
+          errorSummary = oauthInfo.error; failoverCount++;
+          reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: 401, cooldownMs: CONFIG.COOLDOWN_AUTH_OR_QUOTA_MS, error: oauthInfo.error });
+          continue;
+        }
+        effectiveApiKey = oauthInfo.accessToken;
+      }
+
+      const upstreamHeaders = buildCleanHeaders(incomingHeaders, effectiveApiKey, bodyBuffer !== null, upstream);
       const attemptStart = Date.now();
       const abortController = new AbortController();
       const connectTimer = setTimeout(() => abortController.abort(new Error("Connect timeout")), CONFIG.CONNECT_TIMEOUT_MS);
@@ -333,6 +437,14 @@ async function executeAcrossUpstreams(params) {
           res = await callGeminiWebUpstream({ env, ctx, upstream, cookieStr: keyEntry.apiKey, keyId: keyEntry.keyId, model: effectiveModel, chatPayload: payloadForGWeb, signal: abortController.signal, forceQueue: forceQueueGemini });
         } else {
           res = await fetch(targetUrl, { method: httpMethod, headers: upstreamHeaders, body: bodyBuffer, redirect: "follow", signal: abortController.signal });
+          if (isClaudeOAuth && res.status === 401 && oauthInfo?.isRefreshable) {
+            await res.body?.cancel?.().catch(() => {});
+            const reOauth = await resolveClaudeOAuthAccessToken(env, ctx, keyEntry.keyId, keyEntry.apiKey, true);
+            if (reOauth.ok) {
+              const retryHeaders = buildCleanHeaders(incomingHeaders, reOauth.accessToken, bodyBuffer !== null, upstream);
+              res = await fetch(targetUrl, { method: httpMethod, headers: retryHeaders, body: bodyBuffer, redirect: "follow", signal: abortController.signal });
+            }
+          }
         }
 
         clearTimeout(connectTimer);
@@ -355,7 +467,7 @@ async function executeAcrossUpstreams(params) {
             if (!peekResult.ok) {
               abortController.abort(new Error(peekResult.error));
               errorSummary = `SSE fake-200 error: ${peekResult.error}`; failoverCount++;
-              const isQuotaOrAuth = /(quota|insufficient|credit|balance|unauthorized|invalid_api_key|billing|cookie|snlm0e)/i.test(peekResult.error);
+              const isQuotaOrAuth = /(quota|insufficient|credit|balance|unauthorized|invalid_api_key|billing|cookie|snlm0e|oauth)/i.test(peekResult.error);
               const isRateLimit = /(rate_limit|429|too many|overloaded|sorry|captcha)/i.test(peekResult.error);
               const geminiTransientCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
               const cdMs = isGeminiWeb ? (isQuotaOrAuth ? antiBan.cooldownOnAuthErrMs : isRateLimit ? antiBan.cooldownOn429Ms : geminiTransientCd) : (isQuotaOrAuth ? CONFIG.COOLDOWN_AUTH_OR_QUOTA_MS : isRateLimit ? CONFIG.COOLDOWN_RATE_LIMIT_DEFAULT_MS : CONFIG.COOLDOWN_TRANSIENT_BASE_MS);
@@ -416,7 +528,7 @@ async function executeAcrossUpstreams(params) {
           }
           continue;
         }
-        if ([405, 408, 500, 502, 503, 504, 520, 522, 524].includes(res.status)) {
+        if ([405, 408, 500, 502, 503, 504, 520, 522, 524, 529].includes(res.status)) {
           failoverCount++; transientCount++;
           const transientCd = isGeminiWeb ? Math.min(antiBan.cooldownOn429Ms, CONFIG.COOLDOWN_TRANSIENT_BASE_MS) : CONFIG.COOLDOWN_TRANSIENT_BASE_MS;
           reportKeyOutcome(env, ctx, { keyId: keyEntry.keyId, upstream: upstream.name, keyMask: keyEntry.keyMask, ok: false, status: res.status, cooldownMs: transientCd, error: `HTTP ${res.status}` });
@@ -542,9 +654,9 @@ function normalizeRoutingConfig(raw) {
 function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, bodyJson, effectiveModel, isNativeResponsesRoute, isChatCompletionsRoute, isAnthropicRoute, clientStreamRequested, strictSanitize }) {
   const apiType = resolveApiType(upstream);
   const isResponsesOnly = apiType === "responses";
-  const isAnthropicNative = apiType === "anthropic";
+  const isAnthropicNative = apiType === "anthropic" || apiType === "claude-oauth";
   const isGeminiWeb = apiType === "gemini-web";
-  const useResponsesUpstream = !isGeminiWeb && (isNativeResponsesRoute || isResponsesOnly);
+  const useResponsesUpstream = !isGeminiWeb && !isAnthropicNative && (isNativeResponsesRoute || isResponsesOnly);
   const shouldStripSampling = Boolean(strictSanitize || upstream.stripSamplingParams || isResponsesOnly || REASONING_MODEL_REGEX.test(effectiveModel));
 
   let targetSubPath = subPath, responseMode = "passthrough", outgoingPayloadObj = null, outgoingBodyText = rawBodyText;
@@ -554,8 +666,18 @@ function buildUpstreamRequestPlan({ upstream, subPath, httpMethod, rawBodyText, 
       targetSubPath = "chat/completions";
       responseMode = isAnthropicRoute ? "chat_to_anthropic" : "passthrough";
       outgoingPayloadObj = isAnthropicRoute ? convertAnthropicToOpenAIPayload(clonedBody, clientStreamRequested, false, false) : clonedBody;
-    } else if (isAnthropicRoute && isAnthropicNative) {
-      targetSubPath = "messages"; outgoingPayloadObj = clonedBody;
+    } else if (isAnthropicNative) {
+      targetSubPath = "messages";
+      if (isAnthropicRoute) {
+        responseMode = "passthrough";
+        outgoingPayloadObj = clonedBody;
+      } else if (isNativeResponsesRoute) {
+        responseMode = "anthropic_to_responses";
+        outgoingPayloadObj = convertResponsesToAnthropicPayload(clonedBody);
+      } else {
+        responseMode = "anthropic_to_chat";
+        outgoingPayloadObj = convertOpenAIToAnthropicPayload(clonedBody, apiType === "claude-oauth");
+      }
     } else if (isNativeResponsesRoute) {
       targetSubPath = "responses";
       outgoingPayloadObj = normalizeNativeResponsesPayload(clonedBody, isResponsesOnly, shouldStripSampling, strictSanitize);
@@ -678,7 +800,7 @@ function fnv1aHash(str) {
   return h >>> 0;
 }
 function makeKeyId(u, k) { return `${u}:${fnv1aHash(`${u}|${k}`).toString(16)}`; }
-function maskApiKey(k) { const s = String(k || ""); return s.length <= 10 ? "***" : `${s.slice(0, 6)}...${s.slice(-4)}`; }
+function maskApiKey(k) { const s = String(k || ""); return s.length <= 12 ? "***" : `${s.slice(0, 10)}...${s.slice(-4)}`; }
 function getTodayVN() { return new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10); }
 function parseRetryAfterMs(val) {
   if (!val) return 0;
@@ -689,9 +811,10 @@ function parseRetryAfterMs(val) {
 }
 
 // ============================================================================
-// PAYLOAD CONVERTERS
+// PAYLOAD CONVERTERS (OPENAI <-> RESPONSES <-> ANTHROPIC / CLAUDE MAX)
 // ============================================================================
 function mapThinkingBudgetToEffort(b) { const n = Number(b || 0); return n >= 16000 ? "high" : n >= 4000 ? "medium" : "low"; }
+function mapEffortToThinkingBudget(e) { const s = String(e || "").toLowerCase(); return s === "high" ? 16000 : s === "medium" ? 8000 : 2048; }
 function stripUnsupportedParams(p, stripSampling, strict) {
   if (stripSampling) { delete p.temperature; delete p.top_p; delete p.presence_penalty; delete p.frequency_penalty; delete p.logprobs; delete p.top_logprobs; }
   if (strict) { delete p.temperature; delete p.top_p; delete p.presence_penalty; delete p.frequency_penalty; delete p.reasoning; delete p.reasoning_effort; delete p.stream_options; delete p.parallel_tool_calls; }
@@ -702,6 +825,114 @@ function sanitizeGenericChatPayload(body, stripSampling, strict) {
   if (p.thinking && !p.reasoning_effort && !strict) { if (p.thinking.type === "enabled") p.reasoning_effort = mapThinkingBudgetToEffort(p.thinking.budget_tokens); delete p.thinking; }
   return stripUnsupportedParams(p, stripSampling, strict);
 }
+
+function convertOpenAIToAnthropicPayload(chat, isClaudeOAuth = false) {
+  const sysBlocks = [];
+  if (isClaudeOAuth) sysBlocks.push({ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." });
+  const messages = [];
+
+  for (const msg of chat.messages || []) {
+    if (msg.role === "system" || msg.role === "developer") {
+      const t = extractPlainText(msg.content);
+      if (t) sysBlocks.push({ type: "text", text: t });
+      continue;
+    }
+    if (msg.role === "tool") {
+      const block = { type: "tool_result", tool_use_id: msg.tool_call_id || `toolu_${Math.random().toString(36).slice(2, 10)}`, content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "") };
+      const last = messages[messages.length - 1];
+      if (last && last.role === "user" && Array.isArray(last.content)) last.content.push(block);
+      else messages.push({ role: "user", content: [block] });
+      continue;
+    }
+    if (msg.role === "assistant") {
+      const blocks = [];
+      const t = extractPlainText(msg.content);
+      if (t) blocks.push({ type: "text", text: t });
+      if (Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          let inp = {};
+          try { inp = typeof tc.function?.arguments === "string" ? JSON.parse(tc.function.arguments || "{}") : (tc.function?.arguments || {}); } catch {}
+          blocks.push({ type: "tool_use", id: tc.id || `toolu_${Math.random().toString(36).slice(2, 10)}`, name: tc.function?.name || tc.name || "", input: inp });
+        }
+      }
+      if (blocks.length) messages.push({ role: "assistant", content: blocks });
+      continue;
+    }
+    const blocks = [];
+    if (Array.isArray(msg.content)) {
+      for (const p of msg.content) {
+        if (p.type === "text" && p.text) blocks.push({ type: "text", text: p.text });
+        else if (p.type === "image_url") {
+          const u = typeof p.image_url === "string" ? p.image_url : p.image_url?.url || "";
+          const m = u.match(/^data:([^;]+);base64,(.+)$/);
+          if (m) blocks.push({ type: "image", source: { type: "base64", media_type: m[1], data: m[2] } });
+          else if (u) blocks.push({ type: "image", source: { type: "url", url: u } });
+        }
+      }
+    } else if (msg.content !== undefined && msg.content !== null) {
+      blocks.push({ type: "text", text: String(msg.content) });
+    }
+    if (!blocks.length) blocks.push({ type: "text", text: " " });
+    const last = messages[messages.length - 1];
+    if (last && last.role === "user" && Array.isArray(last.content)) last.content.push(...blocks);
+    else messages.push({ role: "user", content: blocks });
+  }
+
+  const maxTokens = Number(chat.max_completion_tokens ?? chat.max_tokens ?? 16384);
+  const p = {
+    model: chat.model,
+    max_tokens: maxTokens,
+    messages: messages.length ? messages : [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+    stream: Boolean(chat.stream)
+  };
+  if (sysBlocks.length) p.system = sysBlocks;
+  if (chat.thinking) {
+    p.thinking = chat.thinking;
+    delete p.temperature;
+  } else if (chat.reasoning_effort) {
+    const budget = mapEffortToThinkingBudget(chat.reasoning_effort);
+    p.thinking = { type: "enabled", budget_tokens: Math.min(budget, Math.max(1024, maxTokens - 1024)) };
+  } else {
+    if (chat.temperature !== undefined) p.temperature = chat.temperature;
+    if (chat.top_p !== undefined) p.top_p = chat.top_p;
+  }
+  if (Array.isArray(chat.stop) && chat.stop.length) p.stop_sequences = chat.stop;
+  else if (typeof chat.stop === "string" && chat.stop) p.stop_sequences = [chat.stop];
+  if (Array.isArray(chat.tools) && chat.tools.length) {
+    p.tools = chat.tools.map((t) => {
+      const fn = t.type === "function" && t.function ? t.function : t;
+      return { name: fn.name, description: fn.description || "", input_schema: fn.parameters || { type: "object", properties: {} } };
+    });
+  }
+  if (chat.tool_choice !== undefined) {
+    if (chat.tool_choice === "auto") p.tool_choice = { type: "auto" };
+    else if (chat.tool_choice === "required") p.tool_choice = { type: "any" };
+    else if (chat.tool_choice === "none") delete p.tools;
+    else if (typeof chat.tool_choice === "object" && chat.tool_choice?.function?.name) p.tool_choice = { type: "tool", name: chat.tool_choice.function.name };
+  }
+  return p;
+}
+
+function convertResponsesToAnthropicPayload(respBody) {
+  const messages = [];
+  if (typeof respBody.input === "string") {
+    messages.push({ role: "user", content: respBody.input });
+  } else if (Array.isArray(respBody.input)) {
+    for (const it of respBody.input) {
+      if (it.type === "message") messages.push({ role: it.role === "assistant" ? "assistant" : "user", content: extractPlainText(it.content) });
+      else if (it.type === "function_call") messages.push({ role: "assistant", content: "", tool_calls: [{ id: it.call_id, type: "function", function: { name: it.name, arguments: it.arguments } }] });
+      else if (it.type === "function_call_output") messages.push({ role: "tool", tool_call_id: it.call_id, content: it.output });
+    }
+  }
+  return convertOpenAIToAnthropicPayload({
+    model: respBody.model,
+    messages: [{ role: "system", content: respBody.instructions || "" }, ...messages],
+    max_tokens: respBody.max_output_tokens || 16384,
+    stream: Boolean(respBody.stream),
+    tools: respBody.tools
+  }, true);
+}
+
 function normalizeNativeResponsesPayload(body, strictCodex, stripSampling, strict) {
   const p = { ...body };
   if (strictCodex) {
@@ -866,6 +1097,143 @@ function passthroughSSEStream({ reader, abortController, responseHeaders, status
       } catch (e) { streamErr = e?.message || "Stream idle timeout"; } finally { onFinishUsage(usage, streamErr); }
     }
   });
+}
+
+function streamAnthropicToChatCompletions({ reader, abortController, fallbackModel, includeUsage, extraHeaders, onFinishUsage }) {
+  const headers = new Headers({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", ...extraHeaders });
+  applyCors(headers);
+  return createManagedSSEResponse({
+    reader, abortController, headers,
+    processor: async ({ safeEnqueue, isClosed, readNext }) => {
+      const decoder = new TextDecoder();
+      const chatId = `chatcmpl_${Date.now()}`, created = Math.floor(Date.now() / 1000);
+      let model = fallbackModel, buffer = "", hasToolCall = false, sentFinish = false, inTok = 0, outTok = 0, cacheTok = 0, streamErr = null, nextToolIndex = 0;
+      const toolIdxMap = new Map();
+      const sendChunk = (delta, finishReason = null, usage = null) => {
+        const chunk = { id: chatId, object: "chat.completion.chunk", created, model, choices: delta !== null ? [{ index: 0, delta, finish_reason: finishReason }] : [] };
+        if (usage) chunk.usage = usage;
+        safeEnqueue(`data: ${JSON.stringify(chunk)}\n\n`);
+      };
+      try {
+        while (!isClosed()) {
+          const { done, value } = await readNext();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n"); buffer = lines.pop() || "";
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith("data:")) continue;
+            const d = line.slice(5).trim();
+            if (!d || d === "[DONE]") continue;
+            let evt; try { evt = JSON.parse(d); } catch { continue; }
+            if (evt.type === "message_start" && evt.message) {
+              if (evt.message.model) model = evt.message.model;
+              const u = evt.message.usage || {};
+              inTok = u.input_tokens || 0;
+              cacheTok = (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+            } else if (evt.type === "content_block_start" && evt.content_block?.type === "tool_use") {
+              hasToolCall = true;
+              const idx = nextToolIndex++;
+              toolIdxMap.set(evt.index, idx);
+              sendChunk({ tool_calls: [{ index: idx, id: evt.content_block.id || `call_${idx}`, type: "function", function: { name: evt.content_block.name || "", arguments: "" } }] });
+            } else if (evt.type === "content_block_delta" && evt.delta) {
+              if (evt.delta.type === "text_delta" && evt.delta.text) sendChunk({ content: evt.delta.text });
+              else if (evt.delta.type === "thinking_delta" && evt.delta.thinking) sendChunk({ reasoning_content: evt.delta.thinking });
+              else if (evt.delta.type === "input_json_delta" && evt.delta.partial_json) {
+                sendChunk({ tool_calls: [{ index: toolIdxMap.get(evt.index) ?? 0, function: { arguments: evt.delta.partial_json } }] });
+              }
+            } else if (evt.type === "message_delta") {
+              if (evt.usage?.output_tokens) outTok = evt.usage.output_tokens;
+              const sr = evt.delta?.stop_reason;
+              sentFinish = true;
+              sendChunk({}, sr === "tool_use" ? "tool_calls" : sr === "max_tokens" ? "length" : (hasToolCall ? "tool_calls" : "stop"));
+            } else if (evt.type === "error") {
+              streamErr = evt.error?.message || "Anthropic stream error";
+              sendChunk({ content: `\n[Error: ${streamErr}]` }, "stop"); sentFinish = true;
+            }
+          }
+        }
+        if (!isClosed()) {
+          if (!sentFinish) sendChunk({}, hasToolCall ? "tool_calls" : "stop");
+          if (includeUsage) sendChunk(null, null, { prompt_tokens: inTok, completion_tokens: outTok, total_tokens: inTok + outTok, prompt_tokens_details: { cached_tokens: cacheTok } });
+          safeEnqueue("data: [DONE]\n\n");
+        }
+      } catch (e) {
+        streamErr = e?.message || "Stream interrupted";
+        if (!isClosed()) { sendChunk({ content: `\n[Gateway Stream Error: ${streamErr}]` }, "stop"); safeEnqueue("data: [DONE]\n\n"); }
+      } finally { onFinishUsage({ inputTokens: inTok, outputTokens: outTok, cachedTokens: cacheTok }, streamErr); }
+    }
+  });
+}
+
+function streamAnthropicToResponses({ reader, abortController, fallbackModel, extraHeaders, onFinishUsage }) {
+  const headers = new Headers({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", ...extraHeaders });
+  applyCors(headers);
+  return createManagedSSEResponse({
+    reader, abortController, headers,
+    processor: async ({ safeEnqueue, isClosed, readNext }) => {
+      const decoder = new TextDecoder();
+      const respId = `resp_${Date.now()}`;
+      let model = fallbackModel, buffer = "", fullText = "", inTok = 0, outTok = 0, cacheTok = 0, streamErr = null;
+      const sendEvt = (obj) => safeEnqueue(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`);
+      try {
+        sendEvt({ type: "response.created", response: { id: respId, object: "response", status: "in_progress", model } });
+        while (!isClosed()) {
+          const { done, value } = await readNext();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n"); buffer = lines.pop() || "";
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith("data:")) continue;
+            const d = line.slice(5).trim();
+            if (!d || d === "[DONE]") continue;
+            let evt; try { evt = JSON.parse(d); } catch { continue; }
+            if (evt.type === "message_start" && evt.message) { if (evt.message.model) model = evt.message.model; inTok = evt.message.usage?.input_tokens || 0; cacheTok = evt.message.usage?.cache_read_input_tokens || 0; }
+            else if (evt.type === "content_block_delta" && evt.delta?.type === "text_delta" && evt.delta.text) { fullText += evt.delta.text; sendEvt({ type: "response.output_text.delta", delta: evt.delta.text }); }
+            else if (evt.type === "content_block_delta" && evt.delta?.type === "thinking_delta" && evt.delta.thinking) { sendEvt({ type: "response.reasoning_summary_text.delta", delta: evt.delta.thinking }); }
+            else if (evt.type === "message_delta" && evt.usage?.output_tokens) outTok = evt.usage.output_tokens;
+          }
+        }
+        if (!isClosed()) {
+          sendEvt({ type: "response.completed", response: { id: respId, object: "response", status: "completed", model, output_text: fullText, output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: fullText }] }], usage: { input_tokens: inTok, output_tokens: outTok, total_tokens: inTok + outTok, input_tokens_details: { cached_tokens: cacheTok } } } });
+        }
+      } catch (e) { streamErr = e?.message || "Stream interrupted"; }
+      finally { onFinishUsage({ inputTokens: inTok, outputTokens: outTok, cachedTokens: cacheTok }, streamErr); }
+    }
+  });
+}
+
+function convertAnthropicJsonToChatCompletion(anth, fallbackModel) {
+  const contentParts = [], reasonParts = [], toolCalls = [];
+  for (const b of anth.content || []) {
+    if (b.type === "text" && b.text) contentParts.push(b.text);
+    else if (b.type === "thinking" && b.thinking) reasonParts.push(b.thinking);
+    else if (b.type === "tool_use") toolCalls.push({ id: b.id || `call_${toolCalls.length}`, type: "function", function: { name: b.name || "", arguments: JSON.stringify(b.input || {}) } });
+  }
+  const msg = { role: "assistant", content: contentParts.join("") || (toolCalls.length ? null : "") };
+  if (reasonParts.length) msg.reasoning_content = reasonParts.join("\n");
+  if (toolCalls.length) msg.tool_calls = toolCalls;
+  const u = extractAnthropicUsage(anth);
+  return {
+    id: anth.id || `chatcmpl_${Date.now()}`,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: anth.model || fallbackModel,
+    choices: [{ index: 0, message: msg, finish_reason: toolCalls.length ? "tool_calls" : anth.stop_reason === "max_tokens" ? "length" : "stop" }],
+    usage: { prompt_tokens: u.inputTokens, completion_tokens: u.outputTokens, total_tokens: u.inputTokens + u.outputTokens, prompt_tokens_details: { cached_tokens: u.cachedTokens } }
+  };
+}
+
+function convertAnthropicJsonToResponses(anth, fallbackModel) {
+  const output = []; let fullText = "";
+  for (const b of anth.content || []) {
+    if (b.type === "thinking" && b.thinking) output.push({ type: "reasoning", summary: [{ type: "summary_text", text: b.thinking }] });
+    else if (b.type === "text" && b.text) { fullText += b.text; output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: b.text }] }); }
+    else if (b.type === "tool_use") output.push({ type: "function_call", id: b.id, call_id: b.id, name: b.name, arguments: JSON.stringify(b.input || {}) });
+  }
+  const u = extractAnthropicUsage(anth);
+  return { id: anth.id || `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "completed", model: anth.model || fallbackModel, output_text: fullText, output, usage: { input_tokens: u.inputTokens, output_tokens: u.outputTokens, total_tokens: u.inputTokens + u.outputTokens } };
 }
 
 function streamResponsesToChatCompletions({ reader, abortController, fallbackModel, includeUsage, extraHeaders, onFinishUsage }) {
@@ -1175,7 +1543,8 @@ async function handleModelsRoute(request, env, ctx, url, upstreamConfig, modelAl
     try { const kv = await env.GATEWAY_KV.get("models_cache_v3", "json"); if (kv?.data) { modelsCache = { expiresAt: Date.now() + CONFIG.MODELS_CACHE_TTL_MS, payload: kv }; return jsonResponse(kv, 200, { "X-Cache": "HIT-KV" }); } } catch {}
   }
   const results = await Promise.allSettled(upstreamConfig.map(async (u) => {
-    if (resolveApiType(u) === "gemini-web") return fallbackStaticModels(u, upstreamConfig.length);
+    const t = resolveApiType(u);
+    if (t === "gemini-web" || t === "claude-oauth") return fallbackStaticModels(u, upstreamConfig.length);
     const keys = Array.isArray(u.keys) ? u.keys.filter(Boolean) : [];
     if (!keys.length) return fallbackStaticModels(u, upstreamConfig.length);
     const chosen = selectOrderedKeys(u.name, keys, Math.floor(Math.random() * 1000))[0];
@@ -1272,7 +1641,7 @@ function validateUpstreamList(list) {
     if (!name) return `Upstream #${i + 1} thiếu trường 'name'.`;
     if (names.has(name.toLowerCase())) return `Trùng tên upstream '${name}'.`;
     names.add(name.toLowerCase());
-    if (!String(u.baseUrl || "").trim()) return `Upstream '${name}' thiếu trường 'baseUrl'.`;
+    if (!String(u.baseUrl || "").trim() && resolveApiType(u) !== "claude-oauth") return `Upstream '${name}' thiếu trường 'baseUrl'.`;
   }
   return "";
 }
@@ -1292,6 +1661,7 @@ async function syncLocalStateFromDO(env, force = false) {
       localState.keyHealth = s.keyHealth || {};
       localState.geminiDaily = s.geminiDaily || { date: getTodayVN(), counts: {} };
       localState.geminiCookies = s.geminiCookies || {};
+      localState.claudeTokens = s.claudeTokens || {};
       localState.routing = normalizeRoutingConfig(s.routing);
       localState.stats = s.stats || localState.stats;
       localState.virtualKeys = s.virtualKeys || {};
@@ -1378,6 +1748,7 @@ export class GatewayState {
       geminiDaily: { date: getTodayVN(), counts: {} },
       geminiCookies: {},
       geminiSessions: {},
+      claudeTokens: {},
       routing: { ...DEFAULT_ROUTING_CONFIG, modelOverrides: {} },
       stats: { requests: 0, success: 0, errors: 0, failovers: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
       virtualKeys: {},
@@ -1402,6 +1773,7 @@ export class GatewayState {
         geminiDaily: s.geminiDaily || { date: getTodayVN(), counts: {} },
         geminiCookies: s.geminiCookies || {},
         geminiSessions: s.geminiSessions || {},
+        claudeTokens: s.claudeTokens || {},
         routing: normalizeRoutingConfig(savedRouting || s.routing),
         stats: s.stats || this.data.stats,
         virtualKeys: s.virtualKeys || {},
@@ -1441,7 +1813,33 @@ export class GatewayState {
       for (const [k, v] of Object.entries(this.data.geminiCookies || {})) {
         safeCookies[k] = { updatedAt: v.updatedAt || 0, source: v.source || "rotated", mask: maskApiKey(v.cookie || "") };
       }
-      return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, routing: this.data.routing, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
+      const safeClaude = {};
+      for (const [k, v] of Object.entries(this.data.claudeTokens || {})) {
+        safeClaude[k] = { expiresAt: v.expiresAt || 0, updatedAt: v.updatedAt || 0, hasRotatedRefresh: Boolean(v.currentRefreshToken) };
+      }
+      return Response.json({ keyHealth: this.data.keyHealth, geminiDaily: this.data.geminiDaily, geminiCookies: safeCookies, claudeTokens: safeClaude, routing: this.data.routing, stats: this.data.stats, virtualKeys: this.data.virtualKeys, logs: this.data.logs });
+    }
+
+    if (path === "/claude-oauth/get-token" && request.method === "POST") {
+      const { keyId, refreshToken, forceRefresh } = await request.json();
+      const existing = this.data.claudeTokens[keyId];
+      if (!forceRefresh && existing?.accessToken && existing.expiresAt && Date.now() < existing.expiresAt - 120000) {
+        return Response.json({ ok: true, accessToken: existing.accessToken, expiresAt: existing.expiresAt });
+      }
+      const rtToUse = existing?.currentRefreshToken || refreshToken;
+      let exchanged = await exchangeClaudeRefreshToken(rtToUse);
+      if (!exchanged.ok && rtToUse !== refreshToken) {
+        exchanged = await exchangeClaudeRefreshToken(refreshToken);
+      }
+      if (!exchanged.ok) return Response.json({ ok: false, error: exchanged.error }, { status: 401 });
+      this.data.claudeTokens[keyId] = {
+        accessToken: exchanged.accessToken,
+        currentRefreshToken: exchanged.newRefreshToken || rtToUse,
+        expiresAt: exchanged.expiresAt,
+        updatedAt: Date.now()
+      };
+      await this.flushIfNeeded(true);
+      return Response.json({ ok: true, accessToken: exchanged.accessToken, expiresAt: exchanged.expiresAt });
     }
 
     if (path === "/set-routing" && request.method === "POST") {
@@ -1512,13 +1910,8 @@ export class GatewayState {
       this.data.logs = []; await this.flushIfNeeded(true); return Response.json({ ok: true });
     }
 
-    if (path === "/gemini-web/acquire" && request.method === "POST") {
-      return this.handleGeminiAcquire(await request.json());
-    }
-
-    if (path === "/gemini-web/release" && request.method === "POST") {
-      return this.handleGeminiRelease(await request.json());
-    }
+    if (path === "/gemini-web/acquire" && request.method === "POST") return this.handleGeminiAcquire(await request.json());
+    if (path === "/gemini-web/release" && request.method === "POST") return this.handleGeminiRelease(await request.json());
 
     return new Response("Not Found", { status: 404 });
   }
@@ -1526,97 +1919,70 @@ export class GatewayState {
   async handleGeminiAcquire({ keyId, fallbackCookie, model, sessionKey, prepared, antiBan }) {
     const ab = { ...GEMINI_DEFAULT_ANTIBAN, ...(antiBan || {}) };
     const now = Date.now();
-
     let faqCacheKey = "";
     if (ab.cacheFaqTtlMs > 0 && prepared?.isSingleTurnPureChat) {
       faqCacheKey = `${model}|${fnv1aHash(prepared.fullPrompt).toString(16)}`;
       const hit = this.geminiFaqCache.get(faqCacheKey);
       if (hit && now < hit.expiresAt) return Response.json({ cached: hit });
     }
-
     this.ensureDailyBucket();
     const dailyUsed = this.data.geminiDaily.counts[keyId] || 0;
     if (ab.maxRpdPerCookie > 0 && dailyUsed >= ab.maxRpdPerCookie) {
       return Response.json({ cap: "rpd", message: `Chạm trần ${ab.maxRpdPerCookie} lượt/ngày` }, { status: 429, headers: { "X-Gemini-Soft-Cap": "rpd" } });
     }
-
     let busy = this.geminiBusy.get(keyId);
     if (!busy) { busy = { inFlight: false, lockedAt: 0, queueLen: 0, lastEndAt: 0, rpmTimestamps: [] }; this.geminiBusy.set(keyId, busy); }
     if (busy.inFlight && Date.now() - busy.lockedAt > 95000) busy.inFlight = false;
-
     busy.rpmTimestamps = busy.rpmTimestamps.filter((t) => t > now - 60000);
     if (ab.maxRpmPerCookie > 0 && busy.rpmTimestamps.length >= ab.maxRpmPerCookie) {
       return Response.json({ cap: "rpm", message: `Chạm trần ${ab.maxRpmPerCookie} RPM` }, { status: 429, headers: { "X-Gemini-Soft-Cap": "rpm" } });
     }
-
     if (busy.inFlight) {
-      if (ab.failFastOnBusy || busy.queueLen >= (ab.maxConcurrentQueue || 2)) {
-        return Response.json({ busy: true }, { status: 503, headers: { "X-Gemini-Busy": "1" } });
-      }
+      if (ab.failFastOnBusy || busy.queueLen >= (ab.maxConcurrentQueue || 2)) return Response.json({ busy: true }, { status: 503, headers: { "X-Gemini-Busy": "1" } });
       busy.queueLen++;
       const dl = Date.now() + 20000;
       while (busy.inFlight && Date.now() < dl) await sleep(250);
       busy.queueLen = Math.max(0, busy.queueLen - 1);
       if (busy.inFlight) return Response.json({ busy: true }, { status: 503, headers: { "X-Gemini-Busy": "1" } });
     }
-
-    busy.inFlight = true;
-    busy.lockedAt = Date.now();
-
+    busy.inFlight = true; busy.lockedAt = Date.now();
     if (busy.lastEndAt > 0 && ab.minIntervalMs > 0) {
       const waitMs = busy.lastEndAt + ab.minIntervalMs + (ab.jitterMs > 0 ? Math.floor(Math.random() * ab.jitterMs) : 0) - Date.now();
       if (waitMs > 0) {
-        if (ab.failFastOnBusy && waitMs > 2500) {
-          busy.inFlight = false;
-          return Response.json({ busy: true }, { status: 503, headers: { "X-Gemini-Busy": "1" } });
-        }
+        if (ab.failFastOnBusy && waitMs > 2500) { busy.inFlight = false; return Response.json({ busy: true }, { status: 503, headers: { "X-Gemini-Busy": "1" } }); }
         await sleep(waitMs);
       }
     }
-
     busy.rpmTimestamps.push(Date.now());
     this.data.geminiDaily.counts[keyId] = dailyUsed + 1;
     this.dirty = true;
-
-    let convMeta = ["", "", ""];
-    let outgoingPrompt = prepared.fullPrompt;
+    let convMeta = ["", "", ""], outgoingPrompt = prepared.fullPrompt;
     const threadKey = (ab.reuseConversation && sessionKey) ? `${keyId}:${model}:${sessionKey}` : "";
     if (threadKey) {
       const prev = this.geminiThreads.get(threadKey);
       if (prev && Date.now() < prev.expiresAt && prepared.msgCount > prev.msgCount && prev.cid) {
         convMeta = [prev.cid, prev.rid || "", prev.rcid || ""];
-        outgoingPrompt = (prev.sysHash === prepared.sysHash || !prepared.sysJoined)
-          ? prepared.latestUserPrompt
-          : `[Updated Context]\n${prepared.sysJoined}\n\n[User]\n${prepared.latestUserPrompt}`;
+        outgoingPrompt = (prev.sysHash === prepared.sysHash || !prepared.sysJoined) ? prepared.latestUserPrompt : `[Updated Context]\n${prepared.sysJoined}\n\n[User]\n${prepared.latestUserPrompt}`;
       }
     }
-
     const activeCookie = this.data.geminiCookies[keyId]?.cookie || fallbackCookie;
     const savedSess = this.data.geminiSessions[keyId] || null;
     const validSess = (savedSess && savedSess.snlm0e && Date.now() < savedSess.expiresAt) ? savedSess : null;
     const reqId = (savedSess?.reqId || Math.floor(100000 + Math.random() * 800000)) + 100000;
     if (savedSess) savedSess.reqId = reqId;
     await this.flushIfNeeded(false);
-
     return Response.json({ ok: true, cookie: activeCookie, session: validSess, reqId, convMeta, outgoingPrompt, threadKey, faqCacheKey });
   }
 
   async handleGeminiRelease({ keyId, cookie, session, clearSession, threadKey, meta, sysHash, msgCount, threadTtlMs, faqCacheKey, faqText, faqReasoning, cacheFaqTtlMs }) {
     const busy = this.geminiBusy.get(keyId);
     if (busy) { busy.inFlight = false; busy.lastEndAt = Date.now(); }
-
     if (cookie) {
       const prev = this.data.geminiCookies[keyId];
-      if (!prev || prev.cookie !== cookie) {
-        this.data.geminiCookies[keyId] = { cookie, updatedAt: Date.now(), source: prev?.source === "admin-hotswap" ? "admin-hotswap" : "rotated" };
-        this.dirty = true;
-      }
+      if (!prev || prev.cookie !== cookie) { this.data.geminiCookies[keyId] = { cookie, updatedAt: Date.now(), source: prev?.source === "admin-hotswap" ? "admin-hotswap" : "rotated" }; this.dirty = true; }
     }
-    if (clearSession) {
-      delete this.data.geminiSessions[keyId]; this.dirty = true;
-    } else if (session?.snlm0e) {
-      this.data.geminiSessions[keyId] = session; this.dirty = true;
-    }
+    if (clearSession) { delete this.data.geminiSessions[keyId]; this.dirty = true; }
+    else if (session?.snlm0e) { this.data.geminiSessions[keyId] = session; this.dirty = true; }
     if (threadKey && meta?.cid) {
       this.geminiThreads.set(threadKey, { cid: meta.cid, rid: meta.rid || "", rcid: meta.rcid || "", sysHash, msgCount: msgCount + 1, expiresAt: Date.now() + (threadTtlMs || GEMINI_DEFAULT_ANTIBAN.threadTtlMs) });
       if (this.geminiThreads.size > 300) { const first = this.geminiThreads.keys().next().value; if (first) this.geminiThreads.delete(first); }
@@ -1645,14 +2011,23 @@ async function handleAdminRoute(request, env, url, rawPath) {
     const parsedCfg = parseUpstreamConfig(env.UPSTREAM_CONFIG);
     const todayCounts = localState.geminiDaily?.counts || {};
     const upstreams = (parsedCfg.data || []).map((u) => {
-      const isGWeb = resolveApiType(u) === "gemini-web", ab = isGWeb ? resolveGeminiAntiBan(u) : null;
+      const apiT = resolveApiType(u), isGWeb = apiT === "gemini-web", ab = isGWeb ? resolveGeminiAntiBan(u) : null;
       return {
-        name: u.name, apiType: resolveApiType(u), priority: u.priority ?? 100,
+        name: u.name, apiType: apiT, priority: u.priority ?? 100,
         models: Array.isArray(u.models) ? u.models : [],
         keysCount: Array.isArray(u.keys) ? u.keys.length : 0, fallbacks: u.fallbackUpstreams || [],
         keys: (Array.isArray(u.keys) ? u.keys.filter(Boolean) : []).map((k) => {
           const keyId = makeKeyId(u.name, k), h = localState.keyHealth[keyId] || {}, cm = localState.geminiCookies?.[keyId];
-          return { keyId, upstream: u.name, apiType: resolveApiType(u), keyMask: cm?.mask || maskApiKey(k), cookieSource: cm?.source || "", dailyUsed: isGWeb ? (todayCounts[keyId] || 0) : 0, dailyLimit: isGWeb ? ab.maxRpdPerCookie : 0, okCount: h.okCount || 0, errCount: h.errCount || 0, ewmaTtfbMs: h.ewmaTtfbMs || 0, cooldownUntil: h.cooldownUntil || 0, lastStatus: h.lastStatus || 0, lastError: h.lastError || "" };
+          const isRefreshToken = apiT === "claude-oauth" && String(k).startsWith("sk-ant-ort01-");
+          return {
+            keyId, upstream: u.name, apiType: apiT,
+            keyMask: cm?.mask || maskApiKey(k),
+            cookieSource: isRefreshToken ? "auto-refresh" : (cm?.source || ""),
+            dailyUsed: isGWeb ? (todayCounts[keyId] || 0) : 0,
+            dailyLimit: isGWeb ? ab.maxRpdPerCookie : 0,
+            okCount: h.okCount || 0, errCount: h.errCount || 0, ewmaTtfbMs: h.ewmaTtfbMs || 0,
+            cooldownUntil: h.cooldownUntil || 0, lastStatus: h.lastStatus || 0, lastError: h.lastError || ""
+          };
         })
       };
     });
@@ -1671,7 +2046,6 @@ async function handleAdminRoute(request, env, url, rawPath) {
     });
   }
 
-  // Full plaintext config for Admin Editor (1A + 2A + 3)
   if (rawPath === "/admin/api/config" && request.method === "GET") {
     const parsedCfg = parseUpstreamConfig(env.UPSTREAM_CONFIG);
     const aliases = parseModelAliases(env.MODEL_ALIASES);
@@ -1683,7 +2057,6 @@ async function handleAdminRoute(request, env, url, rawPath) {
     });
   }
 
-  // Save full UPSTREAM_CONFIG -> Sync & Auto-Deploy to Cloudflare
   if (rawPath === "/admin/api/config/upstreams" && request.method === "POST") {
     try {
       const body = await request.json();
@@ -1711,13 +2084,12 @@ async function handleAdminRoute(request, env, url, rawPath) {
     }
   }
 
-  // Save full MODEL_ALIASES -> Sync & Auto-Deploy to Cloudflare
   if (rawPath === "/admin/api/config/aliases" && request.method === "POST") {
     try {
       const body = await request.json();
       const aliases = body?.aliases;
       if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) {
-        return jsonResponse({ ok: false, error: "MODEL_ALIASES phải là JSON object { \"alias\": \"target\" }" }, 400);
+        return jsonResponse({ ok: false, error: "MODEL_ALIASES phải là JSON object" }, 400);
       }
       const clean = {};
       for (const [k, v] of Object.entries(aliases)) {
@@ -1751,9 +2123,7 @@ async function handleAdminRoute(request, env, url, rawPath) {
         const rawText = await r.text();
         let data = null;
         try { data = JSON.parse(rawText); } catch {}
-        if (!r.ok || !data) {
-          return jsonResponse({ ok: false, error: data?.error || `DO /set-routing trả HTTP ${r.status}: ${rawText.slice(0, 180)}` }, 500);
-        }
+        if (!r.ok || !data) return jsonResponse({ ok: false, error: data?.error || `DO /set-routing trả HTTP ${r.status}` }, 500);
         localState.routing = normalizeRoutingConfig(data.routing || next);
         await syncLocalStateFromDO(env, true);
         return jsonResponse(data, 200);
@@ -1780,16 +2150,10 @@ async function handleAdminRoute(request, env, url, rawPath) {
     const body = await request.json();
     const keyId = String(body.keyId || "").trim();
     const cookie = sanitizeCookieString(body.cookie || "");
-    if (!keyId || !cookie || !cookie.includes("__Secure-1PSID")) {
-      return jsonResponse({ ok: false, error: "Cookie phải chứa __Secure-1PSID" }, 400);
-    }
+    if (!keyId || !cookie || !cookie.includes("__Secure-1PSID")) return jsonResponse({ ok: false, error: "Cookie phải chứa __Secure-1PSID" }, 400);
 
     if (stub) {
-      const r = await stub.fetch("https://do.internal/update-cookie", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keyId, cookie })
-      });
+      const r = await stub.fetch("https://do.internal/update-cookie", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId, cookie }) });
       if (!r.ok) return jsonResponse(await r.json(), r.status);
     }
 
@@ -1800,15 +2164,10 @@ async function handleAdminRoute(request, env, url, rawPath) {
       if (replaced.found) {
         cfSync = await syncSecretToCloudflare(env, "UPSTREAM_CONFIG", cfg.data);
         if (stub && replaced.newKeyId && replaced.newKeyId !== keyId) {
-          await stub.fetch("https://do.internal/update-cookie", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ keyId: replaced.newKeyId, cookie })
-          }).catch(() => {});
+          await stub.fetch("https://do.internal/update-cookie", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId: replaced.newKeyId, cookie }) }).catch(() => {});
         }
       }
     }
-
     await syncLocalStateFromDO(env, true);
     return jsonResponse({ ok: true, syncedToCloudflare: Boolean(cfSync.synced), cfNote: cfSync.error || cfSync.reason || "" });
   }
@@ -1827,27 +2186,13 @@ async function handleAdminRoute(request, env, url, rawPath) {
 
     if (resolveApiType(replaced.upstream) === "gemini-web") {
       if (!newKey.includes("__Secure-1PSID")) return jsonResponse({ ok: false, error: "Cookie Gemini phải chứa __Secure-1PSID" }, 400);
-      if (stub) {
-        await stub.fetch("https://do.internal/update-cookie", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ keyId, cookie: sanitizeCookieString(newKey) })
-        }).catch(() => {});
-      }
+      if (stub) await stub.fetch("https://do.internal/update-cookie", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId, cookie: sanitizeCookieString(newKey) }) }).catch(() => {});
     }
 
     const cfSync = await syncSecretToCloudflare(env, "UPSTREAM_CONFIG", cfg.data);
-    if (!cfSync.synced) {
-      return jsonResponse({ ok: false, error: cfSync.error || cfSync.reason || "Không thể đồng bộ lên Cloudflare" }, 500);
-    }
+    if (!cfSync.synced) return jsonResponse({ ok: false, error: cfSync.error || cfSync.reason || "Không thể đồng bộ lên Cloudflare" }, 500);
 
-    if (stub) {
-      await stub.fetch("https://do.internal/reset-key", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keyId })
-      }).catch(() => {});
-    }
+    if (stub) await stub.fetch("https://do.internal/reset-key", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId }) }).catch(() => {});
     await syncLocalStateFromDO(env, true);
     return jsonResponse({ ok: true, syncedToCloudflare: true });
   }
@@ -1870,11 +2215,11 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
   if (cfg.error) return { error: cfg.error, upstreams: [], models: [] };
   const upstreamConfig = cfg.data, modelAliases = parseModelAliases(env.MODEL_ALIASES), total = upstreamConfig.length;
   const perUpstream = await Promise.all(upstreamConfig.map(async (u) => {
-    const start = Date.now(), keys = Array.isArray(u.keys) ? u.keys.filter(Boolean) : [], base = String(u.baseUrl || "").replace(/\/+$/, "");
+    const start = Date.now(), keys = Array.isArray(u.keys) ? u.keys.filter(Boolean) : [], apiT = resolveApiType(u), base = String(u.baseUrl || (apiT === "claude-oauth" ? "https://api.anthropic.com/v1" : "")).replace(/\/+$/, "");
     const makeStatic = () => fallbackStaticModels(u, total).map((m) => ({ rawId: String(m.id).replace(/\s*\(.*?\)/g, "").trim(), displayId: m.id, upstream: u.name, ownedBy: u.name, source: "static" }));
-    if (resolveApiType(u) === "gemini-web" || !keys.length) {
+    if (apiT === "gemini-web" || apiT === "claude-oauth" || !keys.length) {
       const list = makeStatic();
-      return { name: u.name, baseUrl: base || "https://gemini.google.com", apiType: resolveApiType(u), status: list.length ? "live" : "error", httpStatus: 200, latencyMs: 0, count: list.length, error: list.length ? "" : "Thiếu models/keys", models: list };
+      return { name: u.name, baseUrl: base || "https://gemini.google.com", apiType: apiT, status: list.length ? "live" : "error", httpStatus: 200, latencyMs: 0, count: list.length, error: list.length ? "" : "Thiếu models/keys", models: list };
     }
     let lastHttp = 0, lastErr = "";
     for (const k of selectOrderedKeys(u.name, keys, Math.floor(Math.random() * 1000)).slice(0, 3)) {
@@ -1885,13 +2230,13 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
           const d = await res.json();
           const raw = Array.isArray(d) ? d : Array.isArray(d?.data) ? d.data : Array.isArray(d?.models) ? d.models : [];
           const models = raw.filter((m) => m && (m.id || m.name)).map((m) => { const rId = String(m.id || m.name).replace(/\s*\(.*?\)/g, "").trim(); return { rawId: rId, displayId: total > 1 ? `${rId} (${u.name})` : rId, upstream: u.name, ownedBy: m.owned_by || u.name, source: "live" }; }).sort((a, b) => a.rawId.localeCompare(b.rawId));
-          return { name: u.name, baseUrl: base, apiType: resolveApiType(u), status: "live", httpStatus: res.status, latencyMs: Date.now() - start, count: models.length, error: "", models };
+          return { name: u.name, baseUrl: base, apiType: apiT, status: "live", httpStatus: res.status, latencyMs: Date.now() - start, count: models.length, error: "", models };
         }
         lastErr = `HTTP ${res.status}`;
       } catch (e) { lastErr = e?.message || "Timeout"; }
     }
     const list = makeStatic();
-    return { name: u.name, baseUrl: base, apiType: resolveApiType(u), status: list.length ? "fallback" : "error", httpStatus: lastHttp, latencyMs: Date.now() - start, count: list.length, error: lastErr, models: list };
+    return { name: u.name, baseUrl: base, apiType: apiT, status: list.length ? "fallback" : "error", httpStatus: lastHttp, latencyMs: Date.now() - start, count: list.length, error: lastErr, models: list };
   }));
   const all = Object.entries(modelAliases).map(([a, t]) => ({ rawId: a, displayId: a, upstream: "alias", ownedBy: `alias -> ${t}`, source: "alias" }));
   for (const u of perUpstream) all.push(...u.models);
@@ -1904,17 +2249,17 @@ async function fetchAdminModelsDetail(request, env, forceRefresh = false) {
 }
 
 function renderAdminHTML() {
-  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.6.0</title><style>
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Gateway v3.7.0</title><style>
 :root{--bg:#0b0f17;--card:#121826;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#3b82f6;--red:#ef4444}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--border);flex-wrap:wrap;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px}.badge{font-size:11px;padding:3px 8px;border-radius:999px;font-weight:600;background:#1e293b;color:#93c5fd}.badge.ok{background:#064e3b;color:#6ee7b7}.badge.warn{background:#78350f;color:#fcd34d}.badge.err{background:#7f1d1d;color:#fca5a5}main{max-width:1360px;margin:0 auto;padding:20px;display:grid;gap:16px}.tabs{display:flex;gap:8px;border-bottom:1px solid var(--border);padding-bottom:10px;flex-wrap:wrap}.tab-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600}.tab-btn.active{background:#1e293b;border-color:#334155;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.up-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}.up-card{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:12px}.stat-label{color:var(--muted);font-size:12px;margin-bottom:6px}.stat-val{font-size:24px;font-weight:700}.stat-sub{color:var(--muted);font-size:12px;margin-top:4px}.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px}.head h2{margin:0;font-size:15px}button{background:#1f2937;color:var(--text);border:1px solid #374151;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}button:hover{background:#374151}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:#7f1d1d;border-color:#991b1b;color:#fecaca}input,select,textarea{background:#0f172a;color:var(--text);border:1px solid #334155;padding:7px 10px;border-radius:6px;font-size:13px;font-family:inherit}textarea{width:100%;resize:vertical;font-family:ui-monospace,monospace;font-size:12px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;text-transform:uppercase}.mono{font-family:ui-monospace,monospace;font-size:12px}.wrap{overflow-x:auto}#loginBox{max-width:380px;margin:100px auto;text-align:center}.acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.stack{display:grid;gap:16px}.hidden{display:none!important}#toast{position:fixed;bottom:20px;right:20px;background:#065f46;color:#ecfdf5;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none;z-index:999}#toast.show{opacity:1}.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px;z-index:500}.modal{background:var(--card);border:1px solid #334155;border-radius:12px;width:100%;max-width:820px;max-height:92vh;overflow-y:auto;padding:20px}.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:12px}.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}.field input,.field select{width:100%}.chk{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}
 </style></head><body>
-<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.6.0 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
-<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.6.0</span> <span id="storageBadge" class="badge">...</span> <span id="cfDeployBadge" class="badge">CF Sync: ...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
+<div id="loginBox" class="card"><h2 style="margin-top:0">AI Gateway v3.7.0 Admin</h2><input id="adminKeyInput" type="password" placeholder="ADMIN_KEY / WORKER_AUTH_KEY..." style="width:100%;margin-bottom:12px" onkeydown="if(event.key==='Enter')doLogin()"><button class="primary" style="width:100%;padding:9px" onclick="doLogin()">Đăng nhập</button><p id="loginErr" style="color:var(--red);font-size:12px"></p></div>
+<div id="app" class="hidden"><header><h1>⚡ AI Gateway <span id="verBadge" class="badge">v3.7.0</span> <span id="storageBadge" class="badge">...</span> <span id="cfDeployBadge" class="badge">CF Sync: ...</span></h1><div class="acts"><button onclick="loadState()">↻ Làm mới</button><button onclick="resetKey('ALL')">Mở khóa tất cả Key</button><button class="danger" onclick="clearStats()">Xóa Logs</button><button onclick="logout()">Thoát</button></div></header>
 <main><div class="tabs"><button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">📊 Tổng quan & Keys</button><button id="tabBtn-config" class="tab-btn" onclick="switchTab('config')">⚙️ Cấu hình (Upstreams & Aliases)</button><button id="tabBtn-models" class="tab-btn" onclick="switchTab('models')">🤖 Models API <span id="modelsCountBadge" class="badge">-</span></button></div>
 
 <div id="tab-overview" class="stack">
 <div class="grid"><div class="card"><div class="stat-label">Tổng Requests</div><div class="stat-val" id="stReq">0</div><div class="stat-sub" id="stRate">Success: 100%</div></div><div class="card"><div class="stat-label">Failovers đã cứu</div><div class="stat-val" id="stFailover">0</div><div class="stat-sub" id="stErr">Errors: 0</div></div><div class="card"><div class="stat-label">Tokens</div><div class="stat-val" id="stTok">0</div><div class="stat-sub" id="stCache">In/Out/Cache</div></div><div class="card"><div class="stat-label">Keys / Cookies</div><div class="stat-val" id="stKeys">0/0</div><div class="stat-sub" id="stKv">KV: Off</div></div></div>
 <div class="card"><div class="head"><div><h2>🎛️ Chế độ điều phối Upstream & Model</h2><div id="routingDesc" style="color:var(--muted);font-size:12px;margin-top:3px">Đang tải...</div></div><span id="routingBadge" class="badge ok">AUTO</span></div><div id="routingModeBtns" class="acts" style="margin-bottom:12px"></div><div id="routingModelOverrides" class="up-grid" style="margin-bottom:0"></div></div>
-<div class="card"><div class="head"><h2>🔑 Sức khỏe Key, Anti-Ban RPD & Auto-Deploy Key/Cookie</h2></div><div class="wrap"><table><thead><tr><th>Upstream</th><th>Key / Cookie</th><th>Trạng thái</th><th>Hôm nay</th><th>TTFB</th><th>OK/Lỗi</th><th>Lỗi gần nhất</th><th>Thao tác</th></tr></thead><tbody id="keysTbody"></tbody></table></div></div>
+<div class="card"><div class="head"><h2>🔑 Sức khỏe Key, Anti-Ban RPD & Auto-Deploy Key/Cookie</h2></div><div class="wrap"><table><thead><tr><th>Upstream</th><th>Key / Cookie / OAuth</th><th>Trạng thái</th><th>Hôm nay</th><th>TTFB</th><th>OK/Lỗi</th><th>Lỗi gần nhất</th><th>Thao tác</th></tr></thead><tbody id="keysTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>🎟️ Virtual Keys</h2><div class="acts"><input id="vkName" placeholder="Tên (vd: daitailoc-web)"><input id="vkRpm" type="number" min="0" value="30" style="width:80px"><button class="primary" onclick="createVK()">+ Tạo Key</button></div></div><div class="wrap"><table><thead><tr><th>Tên</th><th>Token</th><th>RPM</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody id="vkTbody"></tbody></table></div></div>
 <div class="card"><div class="head"><h2>📜 Request Logs (100 gần nhất)</h2></div><div class="wrap"><table><thead><tr><th>Giờ</th><th>Client</th><th>Model</th><th>Upstream</th><th>Key</th><th>Status</th><th>TTFB</th><th>Tokens</th><th>Mode / Lỗi</th></tr></thead><tbody id="logsTbody"></tbody></table></div></div>
 </div>
@@ -1922,15 +2267,15 @@ function renderAdminHTML() {
 <div id="tab-config" class="stack hidden">
 <div class="card">
   <div class="head">
-    <div><h2>🧩 Quản lý UPSTREAM_CONFIG (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Thêm, sửa, xóa upstream/key/relay — mỗi lần lưu sẽ tự ghi đè Secret UPSTREAM_CONFIG và deploy ngay.</div></div>
+    <div><h2>🧩 Quản lý UPSTREAM_CONFIG (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Thêm, sửa, xóa upstream/key/token — mỗi lần lưu sẽ tự ghi đè Secret UPSTREAM_CONFIG và deploy ngay.</div></div>
     <div class="acts"><button onclick="loadFullConfig()">↻ Tải lại</button><button onclick="openRawJsonModal()">📝 Edit Raw JSON</button><button class="primary" onclick="openUpstreamModal(-1)">+ Thêm Upstream</button></div>
   </div>
   <div class="wrap"><table><thead><tr><th>Tên</th><th>Loại</th><th>Priority</th><th>Base URL / Relay</th><th>Models</th><th>Keys</th><th>Fallbacks</th><th>Thao tác</th></tr></thead><tbody id="cfgUpstreamsTbody"></tbody></table></div>
 </div>
 <div class="card">
   <div class="head">
-    <div><h2>🏷️ Quản lý MODEL_ALIASES (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Map tên model ngắn sang model thật (vd: <span class="mono">default -> gemini-web-default (gemini-web)</span>).</div></div>
-    <div class="acts"><input id="aliasKeyInput" placeholder="Tên alias (vd: fast)"><input id="aliasValInput" placeholder="Model đích (vd: gpt-6.1-sol)" style="min-width:240px"><button class="primary" onclick="saveAliasItem()">+ Lưu Alias</button></div>
+    <div><h2>🏷️ Quản lý MODEL_ALIASES (Auto-Deploy Cloudflare)</h2><div style="color:var(--muted);font-size:12px;margin-top:3px">Map tên model ngắn sang model thật (vd: <span class="mono">opus -> claude-opus-4-6 (claude-max)</span>).</div></div>
+    <div class="acts"><input id="aliasKeyInput" placeholder="Tên alias (vd: opus)"><input id="aliasValInput" placeholder="Model đích (vd: claude-opus-4-6 (claude-max))" style="min-width:260px"><button class="primary" onclick="saveAliasItem()">+ Lưu Alias</button></div>
   </div>
   <div class="wrap"><table><thead><tr><th>Alias</th><th>Model đích</th><th>Thao tác</th></tr></thead><tbody id="cfgAliasesTbody"></tbody></table></div>
 </div>
@@ -1942,10 +2287,10 @@ function renderAdminHTML() {
 <div id="upstreamModal" class="modal-bg hidden"><div class="modal">
   <div class="head"><h2 id="upModalTitle">Thêm Upstream</h2><button onclick="closeUpstreamModal()">✕ Đóng</button></div>
   <div class="form-grid">
-    <div class="field"><label>Name *</label><input id="f_name" placeholder="vd: gemini-web"></div>
-    <div class="field"><label>API Type</label><select id="f_apiType"><option value="chat">chat (OpenAI Chat)</option><option value="responses">responses (OpenAI Responses)</option><option value="anthropic">anthropic (Claude Native)</option><option value="gemini-web">gemini-web (Cookie)</option></select></div>
+    <div class="field"><label>Name *</label><input id="f_name" placeholder="vd: claude-max"></div>
+    <div class="field"><label>API Type</label><select id="f_apiType" onchange="onApiTypeChange()"><option value="chat">chat (OpenAI Chat)</option><option value="responses">responses (OpenAI Responses)</option><option value="anthropic">anthropic (Claude API Key)</option><option value="claude-oauth">claude-oauth (Claude Max OAuth Token)</option><option value="gemini-web">gemini-web (Cookie)</option></select></div>
     <div class="field"><label>Priority (nhỏ chạy trước)</label><input id="f_priority" type="number" value="1"></div>
-    <div class="field"><label>Base URL *</label><input id="f_baseUrl" placeholder="https://api.example.com/v1"></div>
+    <div class="field"><label>Base URL *</label><input id="f_baseUrl" placeholder="https://api.anthropic.com/v1"></div>
     <div class="field"><label>Relay URL (tùy chọn)</label><input id="f_relayUrl" placeholder="https://relay-gweb.daitailoc.com"></div>
     <div class="field"><label>Relay Secret (tùy chọn)</label><input id="f_relaySecret" placeholder="dtl-relay-2026-secret"></div>
   </div>
@@ -1954,10 +2299,10 @@ function renderAdminHTML() {
     <label class="chk"><input id="f_stripSampling" type="checkbox"> stripSamplingParams</label>
   </div>
   <div class="form-grid">
-    <div class="field"><label>Models (mỗi dòng 1 model)</label><textarea id="f_models" rows="4" placeholder="gemini-web-default&#10;gemini-4-neon-thinking-high"></textarea></div>
-    <div class="field"><label>Fallback Upstreams (cách nhau dấu phẩy)</label><input id="f_fallbacks" placeholder="xingchiapi"></div>
+    <div class="field"><label>Models (mỗi dòng 1 model)</label><textarea id="f_models" rows="4" placeholder="claude-opus-4-6&#10;claude-sonnet-4-6&#10;claude-haiku-4-5-20251001"></textarea></div>
+    <div class="field"><label>Fallback Upstreams (cách nhau dấu phẩy)</label><input id="f_fallbacks" placeholder="gemini-web"></div>
   </div>
-  <div class="field" style="margin-bottom:12px"><label>Keys / Cookies (mỗi dòng 1 key hoặc 1 chuỗi cookie nguyên văn)</label><textarea id="f_keys" rows="4" placeholder="sk-... hoặc SID=...; __Secure-1PSID=..."></textarea></div>
+  <div class="field" style="margin-bottom:12px"><label>Keys / OAuth Tokens / Cookies (mỗi dòng 1 mục)</label><textarea id="f_keys" rows="4" placeholder="sk-ant-ort01-... (Refresh Token Claude Max) hoặc sk-..."></textarea></div>
   <div class="form-grid">
     <div class="field"><label>modelMap (JSON object)</label><textarea id="f_modelMap" rows="3" placeholder='{"from":"to"}'></textarea></div>
     <div class="field"><label>modelHeaders (JSON object)</label><textarea id="f_modelHeaders" rows="3" placeholder='{"model":"header"}'></textarea></div>
@@ -1992,6 +2337,12 @@ async function doLogin(){ADMIN_KEY=document.getElementById("adminKeyInput").valu
 function logout(){sessionStorage.removeItem("gw_admin_key");location.reload();}
 async function loadState(){try{const r=await api("/admin/api/state");if(!r.ok)return false;renderState(await r.json());return true;}catch{return false;}}
 
+function onApiTypeChange(){
+  const t=document.getElementById("f_apiType").value;
+  if(t==="claude-oauth"&&!document.getElementById("f_baseUrl").value.trim()){
+    document.getElementById("f_baseUrl").value="https://api.anthropic.com/v1";
+  }
+}
 async function loadFullConfig(){
   const r=await api("/admin/api/config");
   if(!r.ok)return alert("Không tải được cấu hình");
@@ -2001,7 +2352,7 @@ async function loadFullConfig(){
   renderConfigTab();
 }
 function renderConfigTab(){
-  document.getElementById("cfgUpstreamsTbody").innerHTML=cfgUpstreams.map((u,i)=>'<tr><td><b>'+esc(u.name)+'</b></td><td><span class="badge">'+esc(u.apiType||'chat')+'</span></td><td class="mono">'+(u.priority??100)+'</td><td class="mono" style="max-width:260px;word-break:break-all">'+esc(u.baseUrl)+(u.relayUrl?'<div style="color:#6ee7b7;font-size:11px">Relay: '+esc(u.relayUrl)+'</div>':'')+'</td><td class="mono">'+(Array.isArray(u.models)?u.models.length:0)+'</td><td class="mono">'+(Array.isArray(u.keys)?u.keys.length:0)+'</td><td class="mono">'+esc((u.fallbackUpstreams||[]).join(", ")||"-")+'</td><td class="acts"><button onclick="openUpstreamModal('+i+')">✏️ Sửa</button><button class="danger" onclick="deleteUpstream('+i+')">🗑️ Xóa</button></td></tr>').join("")||'<tr><td colspan="8">Chưa có upstream</td></tr>';
+  document.getElementById("cfgUpstreamsTbody").innerHTML=cfgUpstreams.map((u,i)=>'<tr><td><b>'+esc(u.name)+'</b></td><td><span class="badge">'+esc(u.apiType||'chat')+'</span></td><td class="mono">'+(u.priority??100)+'</td><td class="mono" style="max-width:260px;word-break:break-all">'+esc(u.baseUrl||'https://api.anthropic.com/v1')+(u.relayUrl?'<div style="color:#6ee7b7;font-size:11px">Relay: '+esc(u.relayUrl)+'</div>':'')+'</td><td class="mono">'+(Array.isArray(u.models)?u.models.length:0)+'</td><td class="mono">'+(Array.isArray(u.keys)?u.keys.length:0)+'</td><td class="mono">'+esc((u.fallbackUpstreams||[]).join(", ")||"-")+'</td><td class="acts"><button onclick="openUpstreamModal('+i+')">✏️ Sửa</button><button class="danger" onclick="deleteUpstream('+i+')">🗑️ Xóa</button></td></tr>').join("")||'<tr><td colspan="8">Chưa có upstream</td></tr>';
   const aliasRows=Object.entries(cfgAliases).map(([k,v])=>'<tr><td class="mono"><b>'+esc(k)+'</b></td><td class="mono">'+esc(v)+'</td><td class="acts"><button data-k="'+esc(k)+'" data-v="'+esc(v)+'" onclick="fillAliasForm(this)">✏️ Sửa</button><button class="danger" data-k="'+esc(k)+'" onclick="deleteAlias(this.dataset.k)">🗑️ Xóa</button></td></tr>');
   document.getElementById("cfgAliasesTbody").innerHTML=aliasRows.join("")||'<tr><td colspan="3">Chưa có alias nào</td></tr>';
 }
@@ -2036,12 +2387,13 @@ function parseOptJson(id,label){
 async function submitUpstreamForm(){
   try{
     const name=document.getElementById("f_name").value.trim();
-    const baseUrl=document.getElementById("f_baseUrl").value.trim();
+    const apiType=document.getElementById("f_apiType").value;
+    const baseUrl=document.getElementById("f_baseUrl").value.trim()||(apiType==="claude-oauth"?"https://api.anthropic.com/v1":"");
     if(!name||!baseUrl)return alert("Cần nhập đủ Name và Base URL!");
     const obj={
       name,
       baseUrl,
-      apiType:document.getElementById("f_apiType").value,
+      apiType,
       priority:Number(document.getElementById("f_priority").value||100),
       models:document.getElementById("f_models").value.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean),
       keys:document.getElementById("f_keys").value.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean)
@@ -2132,13 +2484,13 @@ function renderRoutingUI(d){
   currentRouting=d.routing||{mode:"auto",onlyUpstream:"",modelOverrides:{}};
   const rBadge=document.getElementById("routingBadge"),rDesc=document.getElementById("routingDesc"),ups=d.upstreams||[];
   if(currentRouting.mode==="round_robin"){rBadge.className="badge warn";rBadge.textContent="ROUND-ROBIN";rDesc.textContent="Chia luân phiên 1-1 giữa các upstream (lỗi bên nào tự dự phòng bên còn lại).";}
-  else if(currentRouting.mode==="only"&&currentRouting.onlyUpstream){rBadge.className="badge ok";rBadge.textContent="ONLY: "+currentRouting.onlyUpstream;rDesc.textContent="Ép 100% request chạy qua "+currentRouting.onlyUpstream+" (không fallback; Gemini tự xếp hàng chờ nếu trùng nhịp).";}
-  else{rBadge.className="badge ok";rBadge.textContent="AUTO";rDesc.textContent="Ưu tiên theo priority trong UPSTREAM_CONFIG (mặc định Gemini trước, bận/lỗi tự fallback).";}
+  else if(currentRouting.mode==="only"&&currentRouting.onlyUpstream){rBadge.className="badge ok";rBadge.textContent="ONLY: "+currentRouting.onlyUpstream;rDesc.textContent="Ép 100% request chạy qua "+currentRouting.onlyUpstream;}
+  else{rBadge.className="badge ok";rBadge.textContent="AUTO";rDesc.textContent="Ưu tiên theo priority trong UPSTREAM_CONFIG.";}
   const rKey=JSON.stringify({r:currentRouting,u:ups.map(x=>[x.name,x.models||[]])});
   if(rKey===lastRoutingKey)return;
   lastRoutingKey=rKey;
   let btns='<button class="'+(currentRouting.mode==="auto"?"primary":"")+'" data-mode="auto" data-up="" onclick="setRoutingBtn(this)">⚡ Ưu tiên mặc định (Auto)</button>';
-  if(ups.length>1)btns+='<button class="'+(currentRouting.mode==="round_robin"?"primary":"")+'" data-mode="round_robin" data-up="" onclick="setRoutingBtn(this)">🔄 Luân phiên cả 2 (Round-Robin)</button>';
+  if(ups.length>1)btns+='<button class="'+(currentRouting.mode==="round_robin"?"primary":"")+'" data-mode="round_robin" data-up="" onclick="setRoutingBtn(this)">🔄 Luân phiên (Round-Robin)</button>';
   for(const u of ups){const act=currentRouting.mode==="only"&&currentRouting.onlyUpstream===u.name;btns+='<button class="'+(act?"primary":"")+'" data-mode="only" data-up="'+esc(u.name)+'" onclick="setRoutingBtn(this)">🎯 Chỉ '+esc(u.name)+'</button>';}
   document.getElementById("routingModeBtns").innerHTML=btns;
   document.getElementById("routingModelOverrides").innerHTML=ups.map(u=>{
@@ -2172,10 +2524,11 @@ function renderState(d){
     let b='<span class="badge ok">HEALTHY</span>';
     if(rem>0)b=rem>300?'<span class="badge err">COOLDOWN '+Math.ceil(rem/60)+'m</span>':'<span class="badge warn">COOLDOWN '+rem+'s</span>';
     else ok++;
+    const tag=k.cookieSource==="admin-hotswap"?' <span class="badge ok">HOT</span>':k.cookieSource==="auto-refresh"?' <span class="badge ok">AUTO-REFRESH</span>':'';
     const actionBtn=k.apiType==="gemini-web"
       ?'<button data-id="'+esc(k.keyId)+'" onclick="hotSwap(this.dataset.id)">🔄 Cookie</button>'
       :'<button data-id="'+esc(k.keyId)+'" onclick="editKey(this.dataset.id)">✏️ Sửa Key</button>';
-    kr.push('<tr><td><b>'+esc(u.name)+'</b> <span class="badge">'+esc(u.apiType)+'</span></td><td class="mono">'+esc(k.keyMask)+(k.cookieSource==="admin-hotswap"?' <span class="badge ok">HOT</span>':'')+'</td><td>'+b+'</td><td class="mono">'+(k.apiType==="gemini-web"?(k.dailyUsed+'/'+k.dailyLimit):'-')+'</td><td class="mono">'+(k.ewmaTtfbMs?k.ewmaTtfbMs+'ms':'-')+'</td><td class="mono">'+k.okCount+'/'+k.errCount+'</td><td style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis">'+esc(k.lastError||'-')+'</td><td class="acts"><button data-id="'+esc(k.keyId)+'" onclick="resetKey(this.dataset.id)">Unblock</button>'+actionBtn+'</td></tr>');
+    kr.push('<tr><td><b>'+esc(u.name)+'</b> <span class="badge">'+esc(u.apiType)+'</span></td><td class="mono">'+esc(k.keyMask)+tag+'</td><td>'+b+'</td><td class="mono">'+(k.apiType==="gemini-web"?(k.dailyUsed+'/'+k.dailyLimit):'-')+'</td><td class="mono">'+(k.ewmaTtfbMs?k.ewmaTtfbMs+'ms':'-')+'</td><td class="mono">'+k.okCount+'/'+k.errCount+'</td><td style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis">'+esc(k.lastError||'-')+'</td><td class="acts"><button data-id="'+esc(k.keyId)+'" onclick="resetKey(this.dataset.id)">Unblock</button>'+actionBtn+'</td></tr>');
   }
   document.getElementById("stKeys").textContent=ok+"/"+tot+" sống";
   document.getElementById("keysTbody").innerHTML=kr.join("")||'<tr><td colspan="8">Trống</td></tr>';
@@ -2194,12 +2547,12 @@ async function hotSwap(id){
   }else alert(d.error||"Lỗi");
 }
 async function editKey(id){
-  const k=prompt("Nhập API Key mới (sẽ tự lưu vào UPSTREAM_CONFIG & auto-deploy):");
+  const k=prompt("Nhập API Key / OAuth Token mới (tự lưu & auto-deploy lên Cloudflare):");
   if(!k||!k.trim())return;
   const r=await api("/admin/api/edit-key",{method:"POST",body:JSON.stringify({keyId:id,newKey:k.trim()})});
   const d=await r.json();
   if(d.ok){
-    toast("Đã cập nhật Key & auto-deploy lên Cloudflare!");
+    toast("Đã cập nhật Key/Token & auto-deploy lên Cloudflare!");
     setTimeout(loadState,1500);
   }else alert(d.error||"Lỗi");
 }
@@ -2211,7 +2564,7 @@ async function clearStats(){if(confirm("Xóa toàn bộ logs?")){await api("/adm
 }
 
 // ============================================================================
-// GEMINI WEB EDGE-FETCH ADAPTER (ANTI-/sorry/ + MANUAL REDIRECT + OPTIONAL RELAY)
+// GEMINI WEB EDGE-FETCH ADAPTER
 // ============================================================================
 const TOOL_OPEN_TAG = "<tool_call>";
 const TOOL_CLOSE_TAG = "</tool_call>";
@@ -2267,13 +2620,9 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
 
     if (status >= 300 && status < 400) {
       await res.body?.cancel?.().catch(() => {});
-      if (/google\.com\/sorry/i.test(location)) {
-        return { error: "Google chặn IP bằng CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
-      }
+      if (/google\.com\/sorry/i.test(location)) return { error: "Google chặn IP bằng CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
       const isPassiveCheck = /accounts\.google\.com\/ServiceLogin.*passive=/i.test(location) || /RotateCookies/i.test(location);
-      if (/accounts\.google\.com/i.test(location) && !isPassiveCheck) {
-        return { error: `Cookie bị từ chối (redirect -> ${location.slice(0, 120)})`, status: 401, cookie: activeCookie };
-      }
+      if (/accounts\.google\.com/i.test(location) && !isPassiveCheck) return { error: `Cookie bị từ chối (redirect -> ${location.slice(0, 120)})`, status: 401, cookie: activeCookie };
       if (!location) break;
       targetUrl = new URL(location, targetUrl).toString();
       continue;
@@ -2282,15 +2631,11 @@ async function fetchGeminiSessionFromEdge(startCookie, userAgent, sessionTtlMs, 
   }
 
   const html = lastRes ? await lastRes.text() : "";
-  if (/google\.com\/sorry|g-recaptcha|unusual traffic/i.test(html.slice(0, 8000))) {
-    return { error: "Google trả trang CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
-  }
+  if (/google\.com\/sorry|g-recaptcha|unusual traffic/i.test(html.slice(0, 8000))) return { error: "Google trả trang CAPTCHA (/sorry/)", status: 429, cookie: activeCookie };
   const snlm0e = html.match(/"SNlM0e":"([^"]+)"/)?.[1] || "";
   const bl = html.match(/"cfb2h":"([^"]+)"/)?.[1] || html.match(/(boq_assistant-bard-web-server_[a-zA-Z0-9._-]+)/)?.[1] || "";
   const fsid = html.match(/"FdrFJe":"([^"]+)"/)?.[1] || "";
-  if (!snlm0e) {
-    return { error: `Không lấy được SNlM0e (HTTP ${lastStatus}, url=${targetUrl.slice(0, 80)})`, status: 401, cookie: activeCookie };
-  }
+  if (!snlm0e) return { error: `Không lấy được SNlM0e (HTTP ${lastStatus}, url=${targetUrl.slice(0, 80)})`, status: 401, cookie: activeCookie };
 
   return {
     cookie: activeCookie,
@@ -2342,10 +2687,7 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
     if (!usedCachedSession) {
       const sessRes = await fetchGeminiSessionFromEdge(activeCookie, ua, antiBan.sessionTtlMs, upstream, signal);
       if (sessRes.cookie) activeCookie = sessRes.cookie;
-      if (sessRes.error) {
-        releaseDO({ clearSession: true });
-        return Response.json({ error: { message: sessRes.error, type: "gemini_web_auth_error" } }, { status: sessRes.status || 401 });
-      }
+      if (sessRes.error) { releaseDO({ clearSession: true }); return Response.json({ error: { message: sessRes.error, type: "gemini_web_auth_error" } }, { status: sessRes.status || 401 }); }
       activeSession = sessRes.session;
     }
 
@@ -2379,10 +2721,7 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       await gen.res.body?.cancel?.().catch(() => {});
       const sessRes = await fetchGeminiSessionFromEdge(activeCookie, ua, antiBan.sessionTtlMs, upstream, signal);
       if (sessRes.cookie) activeCookie = sessRes.cookie;
-      if (sessRes.error) {
-        releaseDO({ clearSession: true });
-        return Response.json({ error: { message: sessRes.error, type: "gemini_web_auth_error" } }, { status: sessRes.status || 401 });
-      }
+      if (sessRes.error) { releaseDO({ clearSession: true }); return Response.json({ error: { message: sessRes.error, type: "gemini_web_auth_error" } }, { status: sessRes.status || 401 }); }
       activeSession = sessRes.session;
       gen = await sendGenerate(activeSession, activeSession.reqId + 100000);
       if (gen.setCookies.length > 0) activeCookie = mergeCookieHeader(activeCookie, gen.setCookies);
@@ -2392,33 +2731,19 @@ async function callGeminiWebUpstream({ env, ctx, upstream, cookieStr, keyId, mod
       await gen.res.body?.cancel?.().catch(() => {});
       const isSorry = /google\.com\/sorry/i.test(gen.location);
       releaseDO({ clearSession: !isSorry });
-      return Response.json(
-        { error: { message: isSorry ? "Google chặn IP bằng CAPTCHA (/sorry/)" : `Gemini redirect (${gen.location.slice(0, 80)})`, type: isSorry ? "gemini_captcha" : "gemini_web_auth_error" } },
-        { status: isSorry ? 429 : 401 }
-      );
+      return Response.json({ error: { message: isSorry ? "Google chặn IP bằng CAPTCHA (/sorry/)" : `Gemini redirect (${gen.location.slice(0, 80)})`, type: isSorry ? "gemini_captcha" : "gemini_web_auth_error" } }, { status: isSorry ? 429 : 401 });
     }
 
     if (gen.status < 200 || gen.status >= 300 || !gen.res.body) {
       const rawErr = await gen.res.text().catch(() => "");
-      const cleanErr = rawErr
-        .replace(/<style[\s\S]*?<\/style>/gi, "")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 220);
+      const cleanErr = rawErr.replace(/<style[\s\S]*?<\/style>/gi, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
       releaseDO({ clearSession: gen.status === 401 || gen.status === 403 || gen.status === 405 });
-      return Response.json(
-        { error: { message: `Gemini Web HTTP ${gen.status} [bl=${activeSession?.bl ? "ok" : "EMPTY"}, cached=${usedCachedSession}]: ${cleanErr}`, type: "gemini_web_upstream_error" } },
-        { status: gen.status >= 400 ? gen.status : 502 }
-      );
+      return Response.json({ error: { message: `Gemini Web HTTP ${gen.status} [bl=${activeSession?.bl ? "ok" : "EMPTY"}, cached=${usedCachedSession}]: ${cleanErr}`, type: "gemini_web_upstream_error" } }, { status: gen.status >= 400 ? gen.status : 502 });
     }
 
     if (!stream) {
       const rawText = await gen.res.text();
-      if (/google\.com\/sorry|unusual traffic/i.test(rawText.slice(0, 4000))) {
-        releaseDO();
-        return Response.json({ error: { message: "Google trả CAPTCHA (/sorry/)", type: "gemini_captcha" } }, { status: 429 });
-      }
+      if (/google\.com\/sorry|unusual traffic/i.test(rawText.slice(0, 4000))) { releaseDO(); return Response.json({ error: { message: "Google trả CAPTCHA (/sorry/)", type: "gemini_captcha" } }, { status: 429 }); }
       const { text, reasoning, meta, error } = parseGeminiWebFullBody(rawText);
       if (error) { releaseDO(); return Response.json({ error: { message: error, type: "gemini_web_parse_error" } }, { status: 502 }); }
       releaseDO({ threadKey: acq.threadKey, meta, sysHash: prepared.sysHash, msgCount: prepared.msgCount, threadTtlMs: antiBan.threadTtlMs, faqCacheKey: acq.faqCacheKey, faqText: text, faqReasoning: reasoning, cacheFaqTtlMs: antiBan.cacheFaqTtlMs });
@@ -2658,6 +2983,7 @@ function parseGeminiWebFullBody(rawText) {
 // ============================================================================
 function extractResponsesUsage(r) { const u = r?.usage || {}; return { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0, cachedTokens: u.input_tokens_details?.cached_tokens || 0 }; }
 function extractChatUsage(c) { const u = c?.usage || {}; return { inputTokens: u.prompt_tokens || 0, outputTokens: u.completion_tokens || 0, cachedTokens: u.prompt_tokens_details?.cached_tokens || 0 }; }
+function extractAnthropicUsage(a) { const u = a?.usage || {}; return { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0, cachedTokens: (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) }; }
 function extractAnyUsage(o) {
   if (!o || typeof o !== "object") return null;
   if (o.response?.usage) return extractResponsesUsage(o.response);
@@ -2682,9 +3008,21 @@ function buildCleanHeaders(inc, apiKey, hasBody = true, u = null) {
   const h = new Headers();
   const skip = new Set(["host", "authorization", "x-api-key", "anthropic-api-key", "cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor", "cf-ew-via", "cdn-loop", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "content-length", "accept-encoding", "connection"]);
   for (const [k, v] of inc.entries()) if (!skip.has(k.toLowerCase())) h.set(k, v);
-  if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) { h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA); if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR); }
-  if (resolveApiType(u) === "anthropic") { h.set("x-api-key", apiKey); if (!h.has("anthropic-version")) h.set("anthropic-version", "2023-06-01"); }
-  else h.set("Authorization", `Bearer ${apiKey}`);
+  const apiT = resolveApiType(u);
+  if (apiT === "claude-oauth") {
+    h.set("Authorization", `Bearer ${apiKey}`);
+    h.set("anthropic-version", "2023-06-01");
+    h.set("anthropic-beta", CONFIG.CLAUDE_OAUTH_BETA);
+    h.set("User-Agent", "claude-cli/1.0.44 (external, cli)");
+    h.set("x-app", "cli");
+  } else if (apiT === "anthropic") {
+    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) { h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA); if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR); }
+    h.set("x-api-key", apiKey);
+    if (!h.has("anthropic-version")) h.set("anthropic-version", "2023-06-01");
+  } else {
+    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) { h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA); if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR); }
+    h.set("Authorization", `Bearer ${apiKey}`);
+  }
   if (u?.headers && typeof u.headers === "object") for (const [k, v] of Object.entries(u.headers)) h.set(k, String(v));
   h.set("Accept-Encoding", "identity");
   if (hasBody && !h.has("Content-Type")) h.set("Content-Type", "application/json");

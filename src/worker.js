@@ -3070,7 +3070,6 @@ function buildCleanHeaders(inc, apiKey, hasBody = true, u = null) {
     h.set("anthropic-dangerous-direct-browser-access", "true");
     h.set("User-Agent", "claude-cli/2.1.2 (external, cli)");
     h.set("x-app", "cli");
-  }
   } else if (apiT === "anthropic") {
     if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) {
       h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA);

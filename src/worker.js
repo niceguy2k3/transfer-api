@@ -289,6 +289,11 @@ export default {
 // ============================================================================
 async function resolveClaudeOAuthAccessToken(env, ctx, keyId, rawStoredToken, forceRefresh = false) {
   const token = String(rawStoredToken || "").trim();
+  if (!token) {
+    return { ok: false, error: "Claude OAuth token rỗng" };
+  }
+
+  // Nếu là access token trực tiếp (sk-ant-oat01-...) hoặc API key (sk-ant-api...)
   if (!token.startsWith("sk-ant-ort01-")) {
     return { ok: true, accessToken: token, isRefreshable: false };
   }
@@ -306,9 +311,13 @@ async function resolveClaudeOAuthAccessToken(env, ctx, keyId, rawStoredToken, fo
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ keyId, refreshToken: token, forceRefresh })
       });
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
       if (r.ok && d.ok && d.accessToken) {
-        localState.claudeTokens[keyId] = { accessToken: d.accessToken, expiresAt: d.expiresAt || (Date.now() + 3600000), updatedAt: Date.now() };
+        localState.claudeTokens[keyId] = {
+          accessToken: d.accessToken,
+          expiresAt: d.expiresAt || (Date.now() + 3600000),
+          updatedAt: Date.now()
+        };
         return { ok: true, accessToken: d.accessToken, isRefreshable: true };
       }
       return { ok: false, error: d.error || `Claude OAuth refresh failed (HTTP ${r.status})` };
@@ -319,7 +328,11 @@ async function resolveClaudeOAuthAccessToken(env, ctx, keyId, rawStoredToken, fo
 
   const refreshed = await exchangeClaudeRefreshToken(token);
   if (!refreshed.ok) return refreshed;
-  localState.claudeTokens[keyId] = { accessToken: refreshed.accessToken, expiresAt: refreshed.expiresAt, updatedAt: Date.now() };
+  localState.claudeTokens[keyId] = {
+    accessToken: refreshed.accessToken,
+    expiresAt: refreshed.expiresAt,
+    updatedAt: Date.now()
+  };
   return { ok: true, accessToken: refreshed.accessToken, isRefreshable: true };
 }
 
@@ -329,11 +342,12 @@ async function exchangeClaudeRefreshToken(refreshToken) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "Accept": "application/json",
         "User-Agent": "claude-cli/1.0.44 (external, cli)"
       },
       body: JSON.stringify({
         grant_type: "refresh_token",
-        refresh_token: refreshToken,
+        refresh_token: String(refreshToken || "").trim(),
         client_id: CONFIG.CLAUDE_OAUTH_CLIENT_ID
       })
     });
@@ -345,8 +359,8 @@ async function exchangeClaudeRefreshToken(refreshToken) {
     const expiresInSec = Number(data.expires_in || 28800);
     return {
       ok: true,
-      accessToken: data.access_token,
-      newRefreshToken: data.refresh_token || "",
+      accessToken: String(data.access_token).trim(),
+      newRefreshToken: data.refresh_token ? String(data.refresh_token).trim() : "",
       expiresAt: Date.now() + expiresInSec * 1000
     };
   } catch (err) {
@@ -3006,24 +3020,76 @@ function parseUpstreamConfig(s) {
 function fallbackStaticModels(u, total) { return Array.isArray(u.models) ? u.models.map((id) => ({ id: total > 1 ? `${id} (${u.name})` : id, object: "model", owned_by: u.name })) : []; }
 function buildCleanHeaders(inc, apiKey, hasBody = true, u = null) {
   const h = new Headers();
-  const skip = new Set(["host", "authorization", "x-api-key", "anthropic-api-key", "cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor", "cf-ew-via", "cdn-loop", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "content-length", "accept-encoding", "connection"]);
-  for (const [k, v] of inc.entries()) if (!skip.has(k.toLowerCase())) h.set(k, v);
+  const skip = new Set([
+    "host",
+    "authorization",
+    "x-api-key",
+    "anthropic-api-key",
+    "cf-connecting-ip",
+    "cf-ipcountry",
+    "cf-ray",
+    "cf-visitor",
+    "cf-ew-via",
+    "cdn-loop",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "content-length",
+    "accept-encoding",
+    "connection",
+    "originator"
+  ]);
+
+  for (const [k, v] of inc.entries()) {
+    if (!skip.has(k.toLowerCase())) h.set(k, v);
+  }
+
+  // Luôn xóa sạch mọi key header cũ để tránh xung đột với upstream
+  h.delete("x-api-key");
+  h.delete("anthropic-api-key");
+  h.delete("authorization");
+
   const apiT = resolveApiType(u);
+  const cleanKey = String(apiKey || "").trim();
+
   if (apiT === "claude-oauth") {
-    h.set("Authorization", `Bearer ${apiKey}`);
+    // Nếu lỡ cấu hình API key thường (sk-ant-api...) vào claude-oauth thì dùng x-api-key
+    if (cleanKey.startsWith("sk-ant-api")) {
+      h.set("x-api-key", cleanKey);
+    } else {
+      h.set("Authorization", `Bearer ${cleanKey}`);
+    }
     h.set("anthropic-version", "2023-06-01");
     h.set("anthropic-beta", CONFIG.CLAUDE_OAUTH_BETA);
     h.set("User-Agent", "claude-cli/1.0.44 (external, cli)");
     h.set("x-app", "cli");
   } else if (apiT === "anthropic") {
-    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) { h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA); if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR); }
-    h.set("x-api-key", apiKey);
+    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) {
+      h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA);
+    }
+    if (cleanKey.startsWith("sk-ant-oat") || cleanKey.startsWith("sk-ant-ort")) {
+      h.set("Authorization", `Bearer ${cleanKey}`);
+      h.set("anthropic-beta", CONFIG.CLAUDE_OAUTH_BETA);
+    } else {
+      h.set("x-api-key", cleanKey);
+    }
     if (!h.has("anthropic-version")) h.set("anthropic-version", "2023-06-01");
   } else {
-    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) { h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA); if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR); }
-    h.set("Authorization", `Bearer ${apiKey}`);
+    if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) {
+      h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA);
+      if (!h.has("originator")) h.set("originator", CONFIG.DEFAULT_ORIGINATOR);
+    }
+    h.set("Authorization", `Bearer ${cleanKey}`);
   }
-  if (u?.headers && typeof u.headers === "object") for (const [k, v] of Object.entries(u.headers)) h.set(k, String(v));
+
+  if (u?.headers && typeof u.headers === "object") {
+    for (const [k, v] of Object.entries(u.headers)) {
+      if (v === null || v === undefined) h.delete(k);
+      else h.set(k, String(v));
+    }
+  }
+
   h.set("Accept-Encoding", "identity");
   if (hasBody && !h.has("Content-Type")) h.set("Content-Type", "application/json");
   return h;

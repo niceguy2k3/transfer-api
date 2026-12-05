@@ -3060,7 +3060,6 @@ function buildCleanHeaders(inc, apiKey, hasBody = true, u = null) {
   const cleanKey = String(apiKey || "").trim();
 
   if (apiT === "claude-oauth") {
-    // Nếu lỡ cấu hình API key thường (sk-ant-api...) vào claude-oauth thì dùng x-api-key
     if (cleanKey.startsWith("sk-ant-api")) {
       h.set("x-api-key", cleanKey);
     } else {
@@ -3068,8 +3067,10 @@ function buildCleanHeaders(inc, apiKey, hasBody = true, u = null) {
     }
     h.set("anthropic-version", "2023-06-01");
     h.set("anthropic-beta", CONFIG.CLAUDE_OAUTH_BETA);
-    h.set("User-Agent", "claude-cli/1.0.44 (external, cli)");
+    h.set("anthropic-dangerous-direct-browser-access", "true");
+    h.set("User-Agent", "claude-cli/2.1.2 (external, cli)");
     h.set("x-app", "cli");
+  }
   } else if (apiT === "anthropic") {
     if (!ALLOWED_CLIENT_UA_REGEX.test(h.get("User-Agent") || "")) {
       h.set("User-Agent", CONFIG.DEFAULT_CODEX_UA);
